@@ -146,7 +146,7 @@ class Config:
     @property
     def STRATEGY_MAX_TRADE_LOSS_PCT(self) -> float:
         """Per-strategy single-trade loss threshold in percent (negative number)."""
-        return float(os.getenv("STRATEGY_MAX_TRADE_LOSS_PCT", "-1.0"))
+        return float(os.getenv("STRATEGY_MAX_TRADE_LOSS_PCT", "-5.0"))
 
     @property
     def STRATEGY_COOLDOWN_HOURS(self) -> int:

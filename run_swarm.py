@@ -106,6 +106,7 @@ class SwarmSystem:
         self.notifier_task = None
         self._shutdown_requested = False
         self._shutdown_in_progress = False
+        self._risk_alert_sent = False
         self.status_heartbeat_minutes = int(os.getenv("STATUS_HEARTBEAT_MINUTES", "30"))
         self.status_watch_interval = int(os.getenv("STATUS_WATCH_INTERVAL_SECONDS", "300"))
         self.pnl_alert_threshold = float(os.getenv("STATUS_PNL_ALERT_THRESHOLD", "5.0"))
@@ -1171,10 +1172,20 @@ class SwarmSystem:
                 is_safe = await self.risk_manager.check_global_safety()
                 
                 if not is_safe:
-                    logger.critical("🚨 SYSTEM ALERT: Global Risk Manager triggered Safety Halt!")
+                    # Alert only on the transition into an unsafe state.
+                    if not self._risk_alert_sent:
+                        self._risk_alert_sent = True
+                        logger.critical("🚨 SYSTEM ALERT: Global Risk Manager triggered Safety Halt!")
+                        if self.notifier and self.notifier.enabled:
+                            await self.notifier.send_message(
+                                "🚨 *CRITICAL: Circuit Breaker Activated*\nTrading halted due to excessive drawdown."
+                            )
+                elif self._risk_alert_sent:
+                    self._risk_alert_sent = False
+                    logger.info("🟢 Global risk condition cleared; trading resumed.")
                     if self.notifier and self.notifier.enabled:
                         await self.notifier.send_message(
-                            "🚨 *CRITICAL: Circuit Breaker Activated*\nTrading halted due to excessive drawdown."
+                            "🟢 *Global Risk Cleared*\nCircuit breaker reset; trading resumed."
                         )
                 
                 # 2. Dynamic Risk Adjustment based on Hive Mind

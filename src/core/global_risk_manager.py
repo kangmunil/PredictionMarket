@@ -47,10 +47,12 @@ class GlobalRiskManager(RiskManager):
         self.circuit_breaker_active = False
         self.last_pnl_check = 0.0
         self.start_of_day_equity = 0.0
+        self.day_start_realized_pnl = 0.0
+        self.last_reset_date = datetime.now().date()
         self.strategy_loss_streak: Dict[str, int] = {}
         self.strategy_daily_pnl: Dict[str, float] = {}
         self.strategy_cooldowns: Dict[str, datetime] = {}
-        self.strategy_max_trade_loss_pct = -1.0  # -1%
+        self.strategy_max_trade_loss_pct = -5.0  # percent, single-trade cooldown trigger
         self.strategy_cooldown_hours = 4
 
         # Connections (Injected after init)
@@ -66,27 +68,62 @@ class GlobalRiskManager(RiskManager):
         self.delta_tracker = delta_tracker
         self.signal_bus = signal_bus
 
+    def _total_realized_pnl(self) -> float:
+        if not self.pnl_tracker:
+            return 0.0
+        try:
+            return float(self.pnl_tracker.get_summary().get('total_pnl', 0.0))
+        except Exception:
+            return 0.0
+
+    def _rollover_daily_state(self, now: datetime):
+        """Reset daily risk state when the calendar day changes."""
+        today = now.date()
+        if today <= self.last_reset_date:
+            return
+
+        current_total_pnl = self._total_realized_pnl()
+        if self.start_of_day_equity > 0:
+            # Move the baseline to current equity (cash + realized PnL).
+            self.start_of_day_equity = max(
+                self.start_of_day_equity + current_total_pnl, 0.0
+            )
+        self.day_start_realized_pnl = current_total_pnl
+        self.last_reset_date = today
+        self.strategy_daily_pnl.clear()
+        self.strategy_loss_streak.clear()
+
+        if self.circuit_breaker_active:
+            logger.warning("🟢 GlobalRiskManager: circuit breaker auto-reset on new trading day")
+        self.circuit_breaker_active = False
+        logger.info(
+            "🔄 GlobalRiskManager: daily risk state rolled over (baseline equity $%.2f)",
+            self.start_of_day_equity,
+        )
+
     async def check_global_safety(self) -> bool:
         """
         Runs a full diagnostic on portfolio health.
         Returns False if a CRITICAL risk is detected (should stop trading).
         """
         async with self._lock:
-            # 1. P&L Circuit Breaker
+            now = datetime.now()
+            self._rollover_daily_state(now)
+
+            # 1. P&L Circuit Breaker (daily, not lifetime)
             if self.pnl_tracker:
-                summary = self.pnl_tracker.get_summary()
-                total_pnl = float(summary.get('total_pnl', 0.0))
+                total_pnl = self._total_realized_pnl()
+                daily_pnl = total_pnl - self.day_start_realized_pnl
                 
-                # Assume $1000 base if not tracked (should use real equity in production)
-                equity_base = 1000.0 
-                if self.start_of_day_equity > 0:
-                    equity_base = self.start_of_day_equity
+                equity_base = self.start_of_day_equity
+                if equity_base <= 0:
+                    equity_base = max(float(self.total_capital), 1000.0)
                 
-                loss_pct = abs(total_pnl / equity_base) if total_pnl < 0 else 0
+                loss_pct = max(-daily_pnl / equity_base, 0.0) if daily_pnl < 0 else 0.0
                 
                 if loss_pct >= self.max_daily_loss_pct:
                     if not self.circuit_breaker_active:
-                        logger.error(f"🚨 GLOBAL CIRCUIT BREAKER: Portfolio loss {loss_pct:.2%} >= {self.max_daily_loss_pct:.2%}")
+                        logger.error(f"🚨 GLOBAL CIRCUIT BREAKER: Daily loss {loss_pct:.2%} >= {self.max_daily_loss_pct:.2%}")
                         self.circuit_breaker_active = True
                         if self.signal_bus:
                             await self.signal_bus.update_signal("GLOBAL", "RISK", mode="PANIC_SELL")
@@ -158,7 +195,7 @@ class GlobalRiskManager(RiskManager):
         Track per-strategy outcomes.
         Cooldown if:
         - 3 consecutive losses, or
-        - single trade <= -1.0%
+        - single trade PnL% <= strategy_max_trade_loss_pct (configurable)
         """
         if not strategy:
             return
@@ -198,10 +235,13 @@ class GlobalRiskManager(RiskManager):
             self.strategy_cooldowns.pop(key, None)
 
     def get_status(self) -> Dict:
+        daily_pnl = self._total_realized_pnl() - self.day_start_realized_pnl
         return {
             "multiplier": self.risk_multiplier,
             "circuit_breaker": self.circuit_breaker_active,
             "max_loss_pct": self.max_daily_loss_pct,
+            "daily_pnl": daily_pnl,
+            "start_of_day_equity": self.start_of_day_equity,
             "strategy_cooldowns": {
                 k: v.isoformat() for k, v in self.strategy_cooldowns.items()
             },
