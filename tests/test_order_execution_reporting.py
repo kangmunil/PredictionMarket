@@ -41,9 +41,12 @@ class _DummyRestClient:
         self.cancelled.append(order_id)
 
 
-def _make_client(rest_client):
+def _make_client(rest_client, cancel_unfilled=True):
     client = object.__new__(PolyClient)
-    client.config = SimpleNamespace(DRY_RUN=False)
+    client.config = SimpleNamespace(
+        DRY_RUN=False,
+        CANCEL_UNFILLED_TAKER_ORDERS=cancel_unfilled,
+    )
     client.orderbooks = {}
     client.rest_client = rest_client
     client.budget_manager = None
@@ -80,6 +83,19 @@ async def test_partial_fill_reports_matched_size_and_cancels_remainder():
 
     assert result["filled"] == pytest.approx(4.0)
     assert rest.cancelled == ["oid-1"]
+
+
+@pytest.mark.anyio
+async def test_partial_fill_keeps_remainder_when_cancel_disabled():
+    rest = _DummyRestClient(order_state={"status": "matched", "size_matched": "4", "price": "0.5"})
+    client = _make_client(rest, cancel_unfilled=False)
+
+    result = await client.place_limit_order_with_slippage_protection(
+        "token_x", "BUY", size=10.0
+    )
+
+    assert result["filled"] == pytest.approx(4.0)
+    assert rest.cancelled == []
 
 
 @pytest.mark.anyio

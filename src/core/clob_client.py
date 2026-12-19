@@ -1243,17 +1243,27 @@ class PolyClient:
             execution = await self._resolve_order_execution(order_id, shares, limit_price)
 
         if execution.fill_verified and execution.filled_shares < shares * 0.999:
-            logger.warning(
-                "⚠️ Order %s only %.2f/%.2f shares filled (status=%s). Cancelling remainder.",
-                order_id,
-                execution.filled_shares,
-                shares,
-                execution.status,
-            )
-            try:
-                await self.cancel_order(order_id)
-            except Exception as exc:
-                logger.error("❌ Failed to cancel unfilled remainder of %s: %s", order_id, exc)
+            if getattr(self.config, "CANCEL_UNFILLED_TAKER_ORDERS", True):
+                logger.warning(
+                    "⚠️ Order %s only %.2f/%.2f shares filled (status=%s). Cancelling remainder.",
+                    order_id,
+                    execution.filled_shares,
+                    shares,
+                    execution.status,
+                )
+                try:
+                    await self.cancel_order(order_id)
+                except Exception as exc:
+                    logger.error("❌ Failed to cancel unfilled remainder of %s: %s", order_id, exc)
+            else:
+                logger.warning(
+                    "⚠️ Order %s only %.2f/%.2f shares filled (status=%s); remainder left open "
+                    "(CANCEL_UNFILLED_TAKER_ORDERS=false).",
+                    order_id,
+                    execution.filled_shares,
+                    shares,
+                    execution.status,
+                )
 
         logger.info(
             "✅ Order %s: filled %.2f/%.2f @ %.4f (status=%s, verified=%s)",

@@ -154,6 +154,12 @@ class Config:
         return int(os.getenv("STRATEGY_COOLDOWN_HOURS", "4"))
 
     @property
+    def CANCEL_UNFILLED_TAKER_ORDERS(self) -> bool:
+        """If True, cancel the unfilled remainder of taker orders after fill verification."""
+        val = os.getenv("CANCEL_UNFILLED_TAKER_ORDERS", "true").lower()
+        return val in ("true", "1", "yes", "on")
+
+    @property
     def TAKER_FEE(self) -> float:
         return float(os.getenv("TAKER_FEE", "0.002"))
 
