@@ -110,3 +110,37 @@ async def test_handle_ws_book_event_supports_various_level_shapes():
     book = client.orderbooks["token_ws"]
     assert book.get_best_bid() == (0.48, 12.0)
     assert book.get_best_ask() == (0.52, 9.0)
+
+
+def test_avg_price_for_shares_uses_taker_side():
+    book = LocalOrderBook("token_avg")
+    # Asks (what a buyer pays)
+    book.update("SELL", 0.50, 100)
+    book.update("SELL", 0.60, 100)
+    # Bids (what a seller receives)
+    book.update("BUY", 0.40, 100)
+    book.update("BUY", 0.30, 100)
+
+    # BUY consumes asks from the cheapest price up.
+    assert book.get_avg_price_for_shares("BUY", 150) == pytest.approx(
+        (100 * 0.50 + 50 * 0.60) / 150
+    )
+    # SELL consumes bids from the highest price down.
+    assert book.get_avg_price_for_shares("SELL", 150) == pytest.approx(
+        (100 * 0.40 + 50 * 0.30) / 150
+    )
+    # Insufficient depth on the taker side.
+    assert book.get_avg_price_for_shares("BUY", 500) == 0.0
+
+
+def test_max_shares_within_price_respects_taker_limit():
+    book = LocalOrderBook("token_max")
+    book.update("SELL", 0.50, 100)
+    book.update("SELL", 0.60, 100)
+
+    # 200 shares average 0.55 exactly.
+    assert book.get_max_shares_within_price("BUY", 0.55) == pytest.approx(200)
+    # (100*0.5 + 0.6x) / (100+x) = 0.52 -> x = 25 -> 125 shares.
+    assert book.get_max_shares_within_price("BUY", 0.52) == pytest.approx(125)
+    # Limit below the best ask yields nothing.
+    assert book.get_max_shares_within_price("BUY", 0.40) == 0.0

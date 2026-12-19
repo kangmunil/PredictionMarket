@@ -41,6 +41,12 @@ class LocalOrderBook:
         self.asks: Dict[float, float] = {}
 
     def update(self, side: str, price: float, size: float):
+        """Apply a book delta.
+
+        NOTE: `side` here is the *book side label* used by exchange payloads:
+        BUY maps to bids and SELL maps to asks. Taker helpers below use the
+        opposite convention (side = taker action).
+        """
         book = self.bids if side == BUY else self.asks
         if size == 0:
             if price in book: del book[price]
@@ -59,14 +65,20 @@ class LocalOrderBook:
 
     def get_avg_price_for_shares(self, side: str, total_shares: float) -> float:
         """
-        Calculate the average price for a specific number of shares.
-        Used to ensure perfect hedging with equal shares on both legs.
+        Average taker price for executing `total_shares`.
+
+        `side` is the taker action:
+        - BUY  consumes asks from the lowest price up.
+        - SELL consumes bids from the highest price down.
+
+        Returns 0.0 when depth is insufficient.
         """
-        book = self.bids if side == BUY else self.asks
+        side = side.upper()
+        book = self.asks if side == BUY else self.bids
         if not book or total_shares <= 0:
             return 0.0
 
-        prices = sorted(book.keys(), reverse=(side == BUY))
+        prices = sorted(book.keys(), reverse=(side == SELL))
         
         remaining_shares = total_shares
         weighted_sum = 0.0
@@ -90,44 +102,49 @@ class LocalOrderBook:
 
     def get_max_shares_within_price(self, side: str, max_avg_price: float) -> float:
         """
-        Find the maximum number of shares we can buy without the 
-        average price exceeding 'max_avg_price'.
-        Used for size optimization.
+        Maximum shares executable while keeping the average price no worse
+        than `max_avg_price`.
+
+        `side` is the taker action:
+        - BUY: walks asks ascending, average must stay <= max_avg_price.
+        - SELL: walks bids descending, average must stay >= max_avg_price.
         """
-        book = self.bids if side == BUY else self.asks
-        if not book:
+        side = side.upper()
+        book = self.asks if side == BUY else self.bids
+        if not book or max_avg_price <= 0:
             return 0.0
 
-        prices = sorted(book.keys(), reverse=(side == BUY))
+        prices = sorted(book.keys(), reverse=(side == SELL))
         
         total_shares = 0.0
         weighted_sum = 0.0
 
         for price in prices:
-            # If the best price itself is already worse than max_avg, stop
-            if (side == SELL and price > max_avg_price) or (side == BUY and price < max_avg_price):
-                if total_shares == 0: return 0.0
-                break
-                
             size = book[price]
+            if size <= 0:
+                continue
+
             potential_total = total_shares + size
             potential_sum = weighted_sum + (size * price)
-            
-            if (potential_sum / potential_total) <= max_avg_price if side == SELL else (potential_sum / potential_total) >= max_avg_price:
+            potential_avg = potential_sum / potential_total
+
+            within_limit = (
+                potential_avg <= max_avg_price if side == BUY
+                else potential_avg >= max_avg_price
+            )
+            if within_limit:
                 total_shares = potential_total
                 weighted_sum = potential_sum
-            else:
-                # Calculate partial size from this level to hit exactly max_avg_price
-                # (weighted_sum + p*x) / (total_shares + x) = max_avg
-                # weighted_sum + p*x = max_avg*total_shares + max_avg*x
-                # x*(p - max_avg) = max_avg*total_shares - weighted_sum
-                # x = (max_avg*total_shares - weighted_sum) / (p - max_avg)
-                denom = (price - max_avg_price)
-                if abs(denom) > 1e-9:
-                    extra_x = (max_avg_price * total_shares - weighted_sum) / denom
-                    if extra_x > 0:
-                        total_shares += extra_x
-                break
+                continue
+
+            # Partial size from this level to hit exactly max_avg_price:
+            # x = (max_avg * total - weighted) / (price - max_avg)
+            denom = (price - max_avg_price)
+            if abs(denom) > 1e-9:
+                extra_x = (max_avg_price * total_shares - weighted_sum) / denom
+                if extra_x > 0:
+                    total_shares += extra_x
+            break
 
         return total_shares
 
