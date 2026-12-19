@@ -4,6 +4,7 @@ import logging
 import threading
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, List, Callable, Optional, Set, Tuple
 from decimal import Decimal
 import aiohttp
@@ -27,6 +28,42 @@ logger = logging.getLogger(__name__)
 class MarketDelistedError(Exception):
     """Raised when a market or token is no longer found (404/delisted)"""
     pass
+
+
+@dataclass
+class OrderExecution:
+    """Normalized result of an order placement.
+
+    `filled_shares` is the best available estimate of matched size:
+    - verified from the exchange order state when `fill_verified` is True
+    - falls back to the requested size when the lookup fails, so callers
+      never lose track of exposure that may exist (check the flag).
+    """
+    order_id: str
+    status: str = "unknown"
+    requested_shares: float = 0.0
+    filled_shares: float = 0.0
+    avg_price: float = 0.0
+    fill_verified: bool = False
+
+    @property
+    def is_complete(self) -> bool:
+        return (
+            self.fill_verified
+            and self.requested_shares > 0
+            and self.filled_shares >= self.requested_shares * 0.999
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Legacy-compatible payload consumed by strategy parsers."""
+        return {
+            "orderID": self.order_id,
+            "status": self.status,
+            "price": self.avg_price,
+            "filled": self.filled_shares,
+            "requested": self.requested_shares,
+            "fill_verified": self.fill_verified,
+        }
 
 class LocalOrderBook:
     """
@@ -1024,6 +1061,87 @@ class PolyClient:
                 except Exception as exc:
                     logger.debug(f"Limit order allocation release failed: {exc}")
 
+    @staticmethod
+    def _parse_order_state(payload: Any) -> Dict[str, Any]:
+        """Normalize exchange order payloads (dict/object) into fill fields."""
+        def _get(src: Any, *keys: str) -> Any:
+            if src is None:
+                return None
+            if isinstance(src, dict):
+                for key in keys:
+                    value = src.get(key)
+                    if value is not None:
+                        return value
+                return None
+            for key in keys:
+                value = getattr(src, key, None)
+                if value is not None:
+                    return value
+            return None
+
+        status = str(_get(payload, "status", "orderStatus") or "").lower()
+        size_matched = PolyClient._to_float(
+            _get(payload, "size_matched", "sizeMatched", "filled", "matched_size")
+        )
+        original_size = PolyClient._to_float(
+            _get(payload, "original_size", "originalSize", "size")
+        )
+        price = PolyClient._to_float(_get(payload, "price", "avg_price", "avgPrice"))
+        return {
+            "status": status,
+            "size_matched": size_matched,
+            "original_size": original_size,
+            "price": price,
+        }
+
+    async def _resolve_order_execution(
+        self,
+        order_id: str,
+        requested_shares: float,
+        limit_price: float,
+    ) -> OrderExecution:
+        """Query the exchange for the actual fill state of a placed order."""
+        execution = OrderExecution(
+            order_id=order_id,
+            requested_shares=float(requested_shares),
+            avg_price=float(limit_price),
+        )
+        if not self.rest_client:
+            execution.filled_shares = float(requested_shares)
+            return execution
+
+        try:
+            loop = asyncio.get_running_loop()
+            payload = await loop.run_in_executor(None, self.rest_client.get_order, order_id)
+        except Exception as exc:
+            logger.warning(
+                "⚠️ Could not verify fill for order %s (%s); assuming requested %.2f shares",
+                order_id,
+                exc,
+                requested_shares,
+            )
+            # Never hide potentially open exposure when verification fails.
+            execution.filled_shares = float(requested_shares)
+            return execution
+
+        state = self._parse_order_state(payload)
+        execution.status = state["status"] or "unknown"
+        execution.fill_verified = True
+
+        matched = state["size_matched"]
+        if matched is None:
+            # Terminal responses without size_matched imply the whole order.
+            if execution.status in ("matched", "filled", "unmatched", "cancelled", "canceled"):
+                matched = state["original_size"] or 0.0
+            else:
+                matched = 0.0
+        execution.filled_shares = max(0.0, float(matched))
+
+        if state["price"] and state["price"] > 0:
+            execution.avg_price = float(state["price"])
+
+        return execution
+
     async def place_limit_order_with_slippage_protection(self, token_id: str, side: str, amount: float = 0.0, size: float = 0.0, max_slippage_pct: float = 1.0, priority: str = "normal", target_price: Optional[float] = None) -> Optional[Dict]:
         """
         Place a limit order with aggressive pricing to ensure fill within slippage limits.
@@ -1110,13 +1228,43 @@ class PolyClient:
         # 4. Place Order
         order_id = await self.place_limit_order(token_id, side, limit_price, shares)
         
-        if order_id:
-            return {
-                "orderID": order_id,
-                "price": limit_price,
-                "filled": shares
-            }
-        return None
+        if not order_id:
+            return None
+
+        execution = await self._resolve_order_execution(order_id, shares, limit_price)
+
+        # Re-check once when a just-placed order still looks live with no fill.
+        if (
+            execution.fill_verified
+            and execution.filled_shares <= 0
+            and execution.status in ("live", "open", "delayed")
+        ):
+            await asyncio.sleep(0.5)
+            execution = await self._resolve_order_execution(order_id, shares, limit_price)
+
+        if execution.fill_verified and execution.filled_shares < shares * 0.999:
+            logger.warning(
+                "⚠️ Order %s only %.2f/%.2f shares filled (status=%s). Cancelling remainder.",
+                order_id,
+                execution.filled_shares,
+                shares,
+                execution.status,
+            )
+            try:
+                await self.cancel_order(order_id)
+            except Exception as exc:
+                logger.error("❌ Failed to cancel unfilled remainder of %s: %s", order_id, exc)
+
+        logger.info(
+            "✅ Order %s: filled %.2f/%.2f @ %.4f (status=%s, verified=%s)",
+            order_id,
+            execution.filled_shares,
+            shares,
+            execution.avg_price,
+            execution.status,
+            execution.fill_verified,
+        )
+        return execution.to_dict()
 
     async def place_unprotected_aggressive_order(
         self,
@@ -1197,7 +1345,10 @@ class PolyClient:
         
         order_id = await self.place_limit_order(token_id, side, limit_price, shares)
         if order_id:
-            return {"orderID": order_id, "price": limit_price, "filled": shares}
+            # Patient limit orders are expected to rest: report the verified
+            # fill state without cancelling the remainder.
+            execution = await self._resolve_order_execution(order_id, shares, limit_price)
+            return execution.to_dict()
         return None
 
     async def cancel_order(self, order_id: str):

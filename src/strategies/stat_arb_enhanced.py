@@ -881,18 +881,22 @@ class EnhancedStatArbStrategy:
                          # Scaled down for our budget
                          amount = 20.0 
                          
-                         await self.client.place_limit_order_with_slippage_protection(
+                         order_result = await self.client.place_limit_order_with_slippage_protection(
                              token_id=token_id,
                              side=signal_side,
                              amount=amount,
                              priority="high",
                              target_price=target_price
                          )
+                         parsed_order = self._parse_order_response(order_result)
+                         if not parsed_order:
+                             logger.warning("⚠️ Sure-bet order not filled; skipping position record")
+                             continue
                          
                          # Log position
                          self.active_positions[token_id] = {
                              'strategy': 'yield_farm',
-                             'entry_price': price,
+                             'entry_price': parsed_order.get("price", price),
                              'timestamp': datetime.now()
                          }
         except Exception as e:

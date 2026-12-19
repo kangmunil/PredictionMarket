@@ -1526,6 +1526,11 @@ class OptimizedNewsScalper:
                     logger.info(f"   ✅ Order executed{' without protection' if disable_slippage else ' with slippage protection'}")
                     entry_price = float(order_result.get('price', 0.5))
 
+                    shares_filled = float(order_result.get('filled', 0) or 0)
+                    if shares_filled <= 0:
+                        logger.warning("   ⚠️ Order accepted but no shares filled; skipping position record")
+                        return
+
                     if disable_slippage and current_price is not None:
                         intended_price = float(current_price)
                         slippage_cost = (
@@ -1539,8 +1544,6 @@ class OptimizedNewsScalper:
                             (slippage_cost / max(intended_price, 1e-6)) * 10000,
                         )
 
-                    shares_filled = float(order_result.get('filled', position_size / entry_price if entry_price > 0 else 0))
-                    
                     # Track position (Store SHARES not USD)
                     self.positions[token_id] = {
                         "token_id": token_id,
