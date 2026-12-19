@@ -133,18 +133,41 @@ class SpreadScalper:
 
     async def _force_close(self, token_id: str, size: float):
         """Market sell to free up inventory"""
+        pos = self.inventory.get(token_id, {})
         try:
             if self.config.DRY_RUN:
                 logger.info(f"🧪 [DRY RUN] Force Sold {size} of {token_id}")
                 self.inventory.pop(token_id, None)
+                await self._release_inventory_budget(pos)
                 # Record simulated slight loss due to spread crossing
                 self.recent_pnl.append((datetime.now(), -0.05)) 
                 return
 
             await self.client.place_market_order(token_id, "SELL", size)
             self.inventory.pop(token_id, None)
+            await self._release_inventory_budget(pos)
         except Exception as e:
             logger.error(f"Failed to force close {token_id}: {e}")
+
+    @staticmethod
+    def _allocation_id(alloc) -> Optional[str]:
+        """Support both AllocationDecision objects and legacy string IDs."""
+        if alloc is None:
+            return None
+        return getattr(alloc, "allocation_id", alloc)
+
+    async def _release_inventory_budget(self, pos: Optional[dict]):
+        """Release the budget allocation owned by an inventory position (idempotent)."""
+        if not self.budget_manager or not pos:
+            return
+        alloc_id = pos.pop('alloc_id', None)
+        pos.pop('alloc_amount', None)
+        if not alloc_id:
+            return
+        try:
+            await self.budget_manager.release_allocation("spread_scalper", alloc_id, Decimal("0"))
+        except Exception as exc:
+            logger.debug(f"SpreadScalper budget release failed for {alloc_id}: {exc}")
 
     async def _scan_and_quote(self):
         """Find markets with goldilocks spread and place orders"""
@@ -195,6 +218,7 @@ class SpreadScalper:
     async def _place_maker_buy(self, token_id: str, price: float):
         """Place a limit buy order"""
         amount = self.size_per_clip
+        alloc = None
         
         # Budget Check
         if self.budget_manager:
@@ -214,8 +238,12 @@ class SpreadScalper:
                     self.inventory[token_id] = {
                         'size': shares, 
                         'entry_price': price, 
-                        'entry_time': datetime.now()
+                        'entry_time': datetime.now(),
+                        # Allocation ownership moves to inventory until unwind.
+                        'alloc_id': self._allocation_id(alloc),
+                        'alloc_amount': Decimal(str(amount)),
                     }
+                    alloc = None
             else:
                 # Post Limit Order
                 # Note: place_limit_order usually returns immediately. Fill updates happen via WS.
@@ -231,8 +259,10 @@ class SpreadScalper:
 
         except Exception as e:
             logger.error(f"Quote failed: {e}")
-            if self.budget_manager:
-                await self.budget_manager.release_allocation("spread_scalper", alloc, Decimal(str(amount)))
+        finally:
+            # No fill tracking for resting orders yet, so never leave the lock orphaned.
+            if alloc is not None and self.budget_manager:
+                await self.budget_manager.release_allocation("spread_scalper", alloc, Decimal("0"))
 
     def _get_primary_token(self, market: dict) -> Optional[str]:
         # Helper to get YES token

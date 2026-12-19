@@ -638,11 +638,12 @@ class PolyClient:
             logger.error("❌ REST client not initialized")
             return None
 
+        allocation_id = None
+        total_usd = Decimal("0")
         try:
             total_usd = sum(Decimal(str(o['shares'])) * Decimal(str(o['price'])) for o in orders_data)
             
             # 1. Budget Request
-            allocation_id = None
             if self.budget_manager:
                 allocation_id = await self.budget_manager.request_allocation(
                     strategy=self.strategy_name,
@@ -671,12 +672,6 @@ class PolyClient:
             
             PROM_LATENCY.labels(service="clob_batch_order").observe(time.time() - start_time)
 
-            # 4. Release Budget
-            if self.budget_manager and allocation_id:
-                await self.budget_manager.release_allocation(
-                    self.strategy_name, allocation_id, total_usd
-                )
-
             logger.info("✅ Batch order request sent successfully")
             return resp
 
@@ -684,6 +679,15 @@ class PolyClient:
             PROM_API_ERRORS.labels(service="clob_batch_order", error_type="exception").inc()
             logger.error(f"❌ Batch order failed: {e}")
             return None
+        finally:
+            # Always return the reservation to the pool, on success or failure.
+            if self.budget_manager and allocation_id:
+                try:
+                    await self.budget_manager.release_allocation(
+                        self.strategy_name, allocation_id, total_usd
+                    )
+                except Exception as exc:
+                    logger.debug(f"Batch allocation release failed: {exc}")
 
     def get_market(self, condition_id: str):
         """Fetch market details to get token_ids"""
@@ -880,6 +884,8 @@ class PolyClient:
             logger.error("❌ REST client not initialized")
             return None
 
+        allocation_id = None
+        total_usd = 0.0
         try:
             # 1. Minimum Order Value Check (Enforce strict $1.05 minimum)
             # Use Decimal to avoid floating point errors for the $1.00 hard limit
@@ -914,7 +920,6 @@ class PolyClient:
                     return None
 
             # 3. Budget Check
-            allocation_id = None
             if self.budget_manager:
                 allocation_id = await self.budget_manager.request_allocation(
                     strategy=self.strategy_name,
@@ -986,15 +991,21 @@ class PolyClient:
                 PROM_API_ERRORS.labels(service="clob_limit_order", error_type="api_failure").inc()
                 logger.error(f"   ❌ Order failed - could not extract order_id from: {resp}")
                 logger.error(f"   Response type: {type(resp)}, Has order attr: {hasattr(resp, 'order')}")
-                # Release budget if failed
-                if self.budget_manager and allocation_id:
-                    await self.budget_manager.release_allocation(self.strategy_name, allocation_id, float(total_usd))
                 return None
 
         except Exception as e:
             PROM_API_ERRORS.labels(service="clob_limit_order", error_type="exception").inc()
             logger.error(f"❌ Limit order exception: {e}")
             return None
+        finally:
+            # Always return the reservation to the pool, on success or failure.
+            if self.budget_manager and allocation_id:
+                try:
+                    await self.budget_manager.release_allocation(
+                        self.strategy_name, allocation_id, float(total_usd)
+                    )
+                except Exception as exc:
+                    logger.debug(f"Limit order allocation release failed: {exc}")
 
     async def place_limit_order_with_slippage_protection(self, token_id: str, side: str, amount: float = 0.0, size: float = 0.0, max_slippage_pct: float = 1.0, priority: str = "normal", target_price: Optional[float] = None) -> Optional[Dict]:
         """

@@ -169,6 +169,7 @@ class SmartTrendFollower:
                     continue
             except MarketDelistedError as e:
                 logger.warning(f"❌ Market Delisted/Invalid: {token_id}. Auto-removing position. ({e})")
+                await self._release_position_budget(pos)
                 closed_ids.append(token_id)
                 state_changed = True
                 continue
@@ -268,6 +269,7 @@ class SmartTrendFollower:
                     if close_amount_usd < self.client.min_order_value:
                         logger.warning(f"      ⚠️ Cannot Close: Value ${close_amount_usd:.2f} < ${self.client.min_order_value:.2f} min. Marking as 'Zombie' to ignore.")
                         pos['zombie'] = True
+                        await self._release_position_budget(pos)
                         state_changed = True
                         continue
 
@@ -327,11 +329,32 @@ class SmartTrendFollower:
                 
         # Remove closed positions
         for tid in closed_ids:
-            self.active_positions.pop(tid, None)
+            closed_pos = self.active_positions.pop(tid, None)
+            await self._release_position_budget(closed_pos)
             state_changed = True
 
         if state_changed:
             self._save_state()
+
+    async def _release_position_budget(self, pos: Optional[dict], actual_spent: Decimal = Decimal("0")):
+        """Release the budget allocation tied to a position (idempotent)."""
+        if not self.budget_manager or not pos:
+            return
+        alloc_id = pos.pop('alloc_id', None)
+        pos.pop('alloc_amount', None)
+        if not alloc_id:
+            return
+        try:
+            await self.budget_manager.release_allocation("trend_follower", alloc_id, actual_spent)
+        except Exception as exc:
+            logger.debug(f"Budget release failed for {alloc_id}: {exc}")
+
+    @staticmethod
+    def _allocation_id(alloc) -> Optional[str]:
+        """Support both AllocationDecision objects and legacy string IDs."""
+        if alloc is None:
+            return None
+        return getattr(alloc, "allocation_id", alloc)
 
     def _close_key(self, token_id: str) -> str:
         return f"close:{token_id}"
@@ -787,7 +810,9 @@ class SmartTrendFollower:
                         "market_question": market.get('question'),
                         "timestamp": datetime.now().isoformat(),
                         "target_price": float(impact.suggested_price),
-                        "high_water_mark": float(parsed_order.get("price"))
+                        "high_water_mark": float(parsed_order.get("price")),
+                        "alloc_id": self._allocation_id(alloc),
+                        "alloc_amount": str(amount),
                     }
                     self._save_state()
                     self._clear_close_failure(token_id)
@@ -806,7 +831,9 @@ class SmartTrendFollower:
                 "market_question": market.get('question'),
                 "timestamp": datetime.now().isoformat(),
                 "target_price": float(impact.suggested_price),
-                "high_water_mark": float(impact.current_price)
+                "high_water_mark": float(impact.current_price),
+                "alloc_id": self._allocation_id(alloc),
+                "alloc_amount": str(amount),
             }
             self._save_state()
 

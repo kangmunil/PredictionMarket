@@ -139,6 +139,39 @@ async def test_execute_trade_failure_does_not_create_live_position():
     assert budget.releases[0][2] == Decimal("10.0")
 
 
+@pytest.mark.anyio
+async def test_full_close_releases_budget_allocation(tmp_path):
+    client_mock = MagicMock()
+    client_mock.get_real_market_price = AsyncMock(return_value=0.40)  # -20% => hard stop
+    client_mock.get_best_bid_price = MagicMock(return_value=0.40)
+
+    strategy = SmartTrendFollower(client=client_mock)
+    strategy.config.DRY_RUN = True
+    strategy.state_file = str(tmp_path / "trend_state.json")
+    budget = DummyBudgetManager()
+    strategy.budget_manager = budget
+    strategy.active_positions = {}
+
+    token_id = "close_token"
+    strategy.active_positions[token_id] = {
+        'entry_price': 0.50,
+        'size': 20.0,
+        'market_question': 'Close Me',
+        'condition_id': '0xCLOSE',
+        'timestamp': datetime.now().isoformat(),
+        'side': 'BUY',
+        'strategy': 'trend',
+        'high_water_mark': 0.50,
+        'alloc_id': 'alloc-close',
+        'alloc_amount': '10',
+    }
+
+    await strategy._manage_positions()
+
+    assert token_id not in strategy.active_positions
+    assert budget.releases == [("trend_follower", "alloc-close", Decimal("0"))]
+
+
 def test_max_position_initialized_from_config(monkeypatch):
     monkeypatch.setenv("MAX_POSITION_SIZE", "42.5")
     strategy = SmartTrendFollower(client=MagicMock())
