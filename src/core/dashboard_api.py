@@ -9,6 +9,8 @@ connects to for real-time data.
 
 import os
 import logging
+import asyncio
+from contextlib import suppress
 from datetime import datetime
 from typing import Optional, Dict, List
 from fastapi import FastAPI, HTTPException
@@ -161,14 +163,22 @@ async def start_dashboard_api(swarm_system, port: int = 8080):
                 app,
                 host="0.0.0.0",
                 port=current_port,
-                log_level="warning"
+                log_level="warning",
+                # No startup/shutdown hooks are used by dashboard API.
+                lifespan="off",
             )
             server = uvicorn.Server(config)
             
             # Monkey-patch startup to avoid hard crash if bind fails immediately?
             # Actually uvicorn raises on startup.
             logger.info(f"📊 Dashboard API attempting to bind on http://0.0.0.0:{current_port}")
-            await server.serve()
+            try:
+                await server.serve()
+            except asyncio.CancelledError:
+                logger.info("🛑 Dashboard API task cancelled, shutting down server gracefully.")
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(server.shutdown(), timeout=3.0)
+                return
             break # If successful (though serve blocks), we are good.
             
         except (OSError, SystemExit) as e:

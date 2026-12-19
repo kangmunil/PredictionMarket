@@ -239,43 +239,57 @@ CATEGORY_THRESHOLDS = {
         "min_correlation": 0.75,
         "max_cointegration_pvalue": 0.10,
         "min_data_points": 30, # Reduced from 50 (Phase 3.2)
-        "entry_z_threshold": 1.5
+        "entry_z_threshold": 1.5,
+        "exit_z_threshold": 0.5,
+        "stop_loss_z": 2.5,
     },
     "politics": {
         "min_correlation": 0.60,
         "max_cointegration_pvalue": 0.05,
         "min_data_points": 50,
-        "entry_z_threshold": 1.8
+        "entry_z_threshold": 1.8,
+        "exit_z_threshold": 0.6,
+        "stop_loss_z": 2.8,
     },
     "sports": {
         "min_correlation": 0.40,
         "max_cointegration_pvalue": 0.10,  # More lenient
         "min_data_points": 30,
-        "entry_z_threshold": 2.5  # More conservative
+        "entry_z_threshold": 2.5,  # More conservative
+        "exit_z_threshold": 0.7,
+        "stop_loss_z": 3.2,
     },
     "economics": {
         "min_correlation": 0.70,
         "max_cointegration_pvalue": 0.05,
         "min_data_points": 60,
-        "entry_z_threshold": 1.5  # More aggressive (macroeconomic data is reliable)
+        "entry_z_threshold": 1.5,  # More aggressive (macroeconomic data is reliable)
+        "exit_z_threshold": 0.5,
+        "stop_loss_z": 2.4,
     },
     "finance": {
         "min_correlation": 0.80,
         "max_cointegration_pvalue": 0.05,
         "min_data_points": 100,
-        "entry_z_threshold": 2.0
+        "entry_z_threshold": 2.0,
+        "exit_z_threshold": 0.6,
+        "stop_loss_z": 2.8,
     },
     "tech": {
         "min_correlation": 0.60,
         "max_cointegration_pvalue": 0.05,
         "min_data_points": 40,
-        "entry_z_threshold": 2.0
+        "entry_z_threshold": 2.0,
+        "exit_z_threshold": 0.6,
+        "stop_loss_z": 2.8,
     },
     "weather": {
         "min_correlation": 0.50,
         "max_cointegration_pvalue": 0.10,
         "min_data_points": 30,
-        "entry_z_threshold": 2.5
+        "entry_z_threshold": 2.5,
+        "exit_z_threshold": 0.7,
+        "stop_loss_z": 3.0,
     }
 }
 

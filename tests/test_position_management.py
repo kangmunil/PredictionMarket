@@ -1,9 +1,9 @@
 import pytest
-import asyncio
-import json
 import os
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, AsyncMock
+from types import SimpleNamespace
+from decimal import Decimal
 
 import sys
 from pathlib import Path
@@ -13,13 +13,30 @@ if project_root not in sys.path:
 
 from src.strategies.trend_follower import SmartTrendFollower
 
-@pytest.mark.asyncio
+
+class DummyBudgetManager:
+    def __init__(self):
+        self.requests = []
+        self.releases = []
+
+    async def request_allocation(self, strategy: str, amount: Decimal, priority: str = "normal"):
+        alloc_id = f"alloc-{len(self.requests)}"
+        self.requests.append((strategy, amount))
+        return alloc_id
+
+    async def release_allocation(self, strategy: str, allocation_id: str, amount: Decimal):
+        self.releases.append((strategy, allocation_id, amount))
+
+
+@pytest.mark.anyio
 async def test_position_logic_enhancements():
     # Setup mocks
     client_mock = MagicMock()
     # Mocking get_real_market_price
     client_mock.get_real_market_price = AsyncMock()
     client_mock.get_all_positions = AsyncMock(return_value=[])
+    client_mock.get_market_cached = AsyncMock(return_value={'question': 'Sync Question', 'condition_id': '0xSYNC'})
+    client_mock.get_best_bid_price = MagicMock(return_value=0.0)
     client_mock.place_limit_order_with_slippage_protection = AsyncMock(return_value={"orderID": "test_order", "price": 0.5, "filled": 10})
     
     # Clean up any existing state file for test
@@ -28,6 +45,7 @@ async def test_position_logic_enhancements():
         os.remove(state_file)
         
     strategy = SmartTrendFollower(client=client_mock)
+    strategy.config.DRY_RUN = True
     
     # Manually inject a position
     token_id = "test_token_123"
@@ -85,15 +103,48 @@ async def test_position_logic_enhancements():
     client_mock.get_all_positions.return_value = [
         {'asset_id': 'sync_token', 'size': '25.0', 'avgPrice': '0.30'}
     ]
-    # Mock market lookup for sync
-    client_mock.get_market_cached = AsyncMock(return_value={'question': 'Sync Question', 'condition_id': '0xSYNC'})
     
     await strategy._sync_with_account()
     assert 'sync_token' in strategy.active_positions
     assert strategy.active_positions['sync_token']['size'] == 25.0
     assert strategy.active_positions['sync_token']['high_water_mark'] == 0.30
-
+    
     print("\nAdvanced Position Management Verification successful!")
 
-if __name__ == "__main__":
-    asyncio.run(test_position_logic_enhancements())
+
+@pytest.mark.anyio
+async def test_execute_trade_failure_does_not_create_live_position():
+    client = MagicMock()
+    client.place_limit_order_with_slippage_protection = AsyncMock(return_value={"orderID": "bad", "filled": 0, "price": 0.5})
+
+    strategy = SmartTrendFollower(client=client)
+    strategy.config.DRY_RUN = False
+    budget = DummyBudgetManager()
+    strategy.budget_manager = budget
+
+    market = {
+        "condition_id": "0xCOND",
+        "conditionId": "0xCOND",
+        "question": "Failure Case",
+    }
+    impact = SimpleNamespace(suggested_price=0.5, current_price=0.5)
+
+    await strategy._execute_trend_trade("0xTOKEN", "BUY", market, impact)
+
+    assert "0xTOKEN" not in strategy.active_positions
+    assert strategy._is_cooldown("0xCOND")
+    assert budget.requests
+    assert len(budget.releases) == 1
+    assert budget.releases[0][0] == "trend_follower"
+    assert budget.releases[0][2] == Decimal("10.0")
+
+
+def test_max_position_initialized_from_config(monkeypatch):
+    monkeypatch.setenv("MAX_POSITION_SIZE", "42.5")
+    strategy = SmartTrendFollower(client=MagicMock())
+    assert strategy.max_position == 42.5
+
+
+def test_trend_follower_cooldown_is_one_hour():
+    strategy = SmartTrendFollower(client=MagicMock())
+    assert strategy.cooldown_duration == timedelta(hours=1)

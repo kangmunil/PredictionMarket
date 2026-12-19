@@ -4,7 +4,7 @@ import logging
 import threading
 import os
 import time
-from typing import Dict, List, Callable, Optional, Set, Tuple
+from typing import Any, Dict, List, Callable, Optional, Set, Tuple
 from decimal import Decimal
 import aiohttp
 import websockets
@@ -299,6 +299,133 @@ class PolyClient:
         """Inject Redis client for caching"""
         self.redis = redis_client
 
+    @staticmethod
+    def _to_float(value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _normalize_orderbook_level(level: Any) -> Optional[Tuple[float, float]]:
+        """Normalize a single orderbook level to (price, size)."""
+        if level is None:
+            return None
+
+        if isinstance(level, dict):
+            price = level.get("price", level.get("p"))
+            size = level.get("size", level.get("s"))
+            if price is None or size is None:
+                return None
+            price_f = PolyClient._to_float(price)
+            size_f = PolyClient._to_float(size)
+            if price_f is None or size_f is None:
+                return None
+            return price_f, size_f
+
+        if isinstance(level, (list, tuple)):
+            if len(level) < 2:
+                return None
+            price_f = PolyClient._to_float(level[0])
+            size_f = PolyClient._to_float(level[1])
+            if price_f is None or size_f is None:
+                return None
+            return price_f, size_f
+
+        price = getattr(level, "price", None)
+        if price is None:
+            price = getattr(level, "p", None)
+        size = getattr(level, "size", None)
+        if size is None:
+            size = getattr(level, "s", None)
+        if price is None or size is None:
+            return None
+        price_f = PolyClient._to_float(price)
+        size_f = PolyClient._to_float(size)
+        if price_f is None or size_f is None:
+            return None
+        return price_f, size_f
+
+    @staticmethod
+    def _normalize_orderbook_levels(raw_levels: Any) -> List[Tuple[float, float]]:
+        """Normalize orderbook side payload (list/dict/object) into sortable levels."""
+        if raw_levels is None:
+            return []
+
+        if isinstance(raw_levels, dict):
+            if "price" in raw_levels or "size" in raw_levels:
+                normalized = PolyClient._normalize_orderbook_level(raw_levels)
+                return [normalized] if normalized else []
+            normalized = []
+            for price, size in raw_levels.items():
+                normalized_level = PolyClient._normalize_orderbook_level((price, size))
+                if normalized_level:
+                    normalized.append(normalized_level)
+            return normalized
+
+        if isinstance(raw_levels, (list, tuple)):
+            return [
+                normalized
+                for normalized in (PolyClient._normalize_orderbook_level(level) for level in raw_levels)
+                if normalized is not None
+            ]
+
+        normalized = PolyClient._normalize_orderbook_level(raw_levels)
+        return [normalized] if normalized else []
+
+    @staticmethod
+    def _extract_best_book_level(raw_levels: Any, side: str) -> Tuple[float, float]:
+        """Return best (price, size) for ask/bid selection."""
+        levels = PolyClient._normalize_orderbook_levels(raw_levels)
+        if not levels:
+            return 0.0, 0.0
+
+        side = side.upper()
+        if side == BUY:
+            # BUY uses best ask = minimum price.
+            best = min((lvl for lvl in levels if lvl[1] > 0 and lvl[0] > 0), key=lambda item: item[0], default=(0.0, 0.0))
+            return best
+        if side == SELL:
+            # SELL uses best bid = maximum price.
+            best = max((lvl for lvl in levels if lvl[1] > 0 and lvl[0] > 0), key=lambda item: item[0], default=(0.0, 0.0))
+            return best
+        return 0.0, 0.0
+
+    @staticmethod
+    def _extract_orderbook_side(orderbook: Any, side: str) -> Any:
+        side = side.upper()
+        side_key = "asks" if side == BUY else "bids"
+
+        if isinstance(orderbook, dict):
+            if side_key in orderbook:
+                return orderbook[side_key]
+            if side_key[:-1] in orderbook:
+                return orderbook[side_key[:-1]]
+
+        if hasattr(orderbook, side_key):
+            return getattr(orderbook, side_key)
+        if hasattr(orderbook, side_key[:-1]):
+            return getattr(orderbook, side_key[:-1])
+        return []
+
+    @staticmethod
+    def _fill_book_from_levels(book: LocalOrderBook, side: str, raw_levels: Any) -> int:
+        """Normalize and apply levels to a LocalOrderBook. Returns applied count."""
+        normalized = PolyClient._normalize_orderbook_levels(raw_levels)
+        if not normalized:
+            return 0
+
+        count = 0
+        for price, size in normalized:
+            try:
+                book.update(side, price, size)
+                count += 1
+            except Exception:
+                continue
+        return count
+
     # --- WebSocket & Trading Methods (Already defined in previous step, ensuring consistency) ---
     async def start_ws(self):
         backoff = 1
@@ -421,19 +548,17 @@ class PolyClient:
                     asset_id = event.get('asset_id')
                     if asset_id in self.orderbooks:
                         book = self.orderbooks[asset_id]
-                        # Handle both dict and list formats for bids/asks
-                        for item in event.get('bids', []):
-                            if isinstance(item, dict):
-                                p, s = item.get('price'), item.get('size')
-                            else:
-                                p, s = item[0], item[1]
-                            book.update(BUY, float(p), float(s))
-                        for item in event.get('asks', []):
-                            if isinstance(item, dict):
-                                p, s = item.get('price'), item.get('size')
-                            else:
-                                p, s = item[0], item[1]
-                            book.update(SELL, float(p), float(s))
+                        # Normalize mixed bid/ask payload shapes (dict/list/object).
+                        bids_applied = self._fill_book_from_levels(
+                            book, BUY, self._extract_orderbook_side(event, SELL)
+                        )
+                        asks_applied = self._fill_book_from_levels(
+                            book, SELL, self._extract_orderbook_side(event, BUY)
+                        )
+                        if bids_applied == 0 and asks_applied == 0:
+                            logger.debug(
+                                "⚠️ WebSocket book update had no usable levels for %s", asset_id
+                            )
                         if asset_id in self.callbacks:
                             for cb in self.callbacks[asset_id]:
                                 if asyncio.iscoroutinefunction(cb): await cb(asset_id, book)
@@ -707,10 +832,14 @@ class PolyClient:
                     data = await resp.json()
                     new_book = LocalOrderBook(token_id)
                     # Data format: {bids: [{price, size}], asks: [...]}
-                    for b in data.get('bids', []):
-                        new_book.update("BUY", float(b['price']), float(b['size']))
-                    for a in data.get('asks', []):
-                        new_book.update("SELL", float(a['price']), float(a['size']))
+                    bids_applied = self._fill_book_from_levels(
+                        new_book, BUY, self._extract_orderbook_side(data, SELL)
+                    )
+                    asks_applied = self._fill_book_from_levels(
+                        new_book, SELL, self._extract_orderbook_side(data, BUY)
+                    )
+                    if bids_applied == 0 and asks_applied == 0:
+                        logger.debug(f"📉 REST orderbook payload contained no usable levels for {token_id}")
                     return new_book
         except Exception as e:
             logger.debug(f"REST book fetch failed for {token_id}: {e}")
@@ -892,12 +1021,8 @@ class PolyClient:
             # Fallback to REST if not subscribed to WS
             try:
                 book = self.rest_client.get_order_book(token_id)
-                if side == 'BUY' and book.asks:
-                    best_price = float(book.asks[0].price)
-                elif side == 'SELL' and book.bids:
-                    best_price = float(book.bids[0].price)
-                else:
-                    best_price = 0.0
+                side_levels = self._extract_orderbook_side(book, side)
+                best_price, _ = self._extract_best_book_level(side_levels, side)
             except Exception:
                 best_price = 0.0
                 
@@ -1121,10 +1246,8 @@ class PolyClient:
             try:
                 if self.rest_client:
                     ob = self.rest_client.get_order_book(token_id)
-                    if ob.asks:
-                        best_ask = float(ob.asks[0].price)
-                    if ob.bids:
-                        best_bid = float(ob.bids[0].price)
+                    best_ask, _ = self._extract_best_book_level(self._extract_orderbook_side(ob, BUY), BUY)
+                    best_bid, _ = self._extract_best_book_level(self._extract_orderbook_side(ob, SELL), SELL)
             except Exception as exc:
                 if "404" in str(exc) or "No orderbook" in str(exc):
                     # Critical: signal caller to remove this token

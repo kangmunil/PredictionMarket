@@ -68,7 +68,6 @@ class Config:
             "trump", "elon musk", "fed rate", "powell", "inflation", 
             "sec", "crypto regulation", "binance", "coinbase",
             "hack", "listing", "liquidation"
-            "hack", "listing", "liquidation"
         ]
 
     @property
@@ -112,9 +111,47 @@ class Config:
         return float(os.getenv("MAX_POSITION_SIZE", "10.0"))
 
     @property
+    def STATARB_BLOCK_SYNTHETIC_HISTORY(self) -> bool:
+        """
+        If True, StatArb will block new entries when either leg uses
+        synthetic history instead of real market history.
+        """
+        val = os.getenv("STATARB_BLOCK_SYNTHETIC_HISTORY", "true").lower()
+        return val in ("true", "1", "yes", "on")
+
+    @property
+    def STATARB_PROXY_MAX_EXPIRY_DIFF_HOURS(self) -> int:
+        """Maximum expiry gap allowed when building proxy-peg pairs."""
+        try:
+            return max(1, int(os.getenv("STATARB_PROXY_MAX_EXPIRY_DIFF_HOURS", "12")))
+        except (TypeError, ValueError):
+            return 12
+
+    @property
+    def ENABLE_ELITE_MIMIC(self) -> bool:
+        """Whether EliteMimic agent should be initialized."""
+        val = os.getenv("ENABLE_ELITE_MIMIC", "true").lower()
+        return val in ("true", "1", "yes", "on")
+
+    @property
     def RISK_PER_TRADE_PERCENT(self) -> float:
         """Percentage of portfolio to risk per trade (0.01 = 1%)"""
         return float(os.getenv("RISK_PER_TRADE_PERCENT", "0.02"))
+
+    @property
+    def GLOBAL_DAILY_LOSS_LIMIT_PCT(self) -> float:
+        """Global daily loss hard-stop percentage."""
+        return float(os.getenv("GLOBAL_DAILY_LOSS_LIMIT_PCT", "0.02"))
+
+    @property
+    def STRATEGY_MAX_TRADE_LOSS_PCT(self) -> float:
+        """Per-strategy single-trade loss threshold in percent (negative number)."""
+        return float(os.getenv("STRATEGY_MAX_TRADE_LOSS_PCT", "-1.0"))
+
+    @property
+    def STRATEGY_COOLDOWN_HOURS(self) -> int:
+        """Per-strategy cooldown duration after risk trigger."""
+        return int(os.getenv("STRATEGY_COOLDOWN_HOURS", "4"))
 
     @property
     def TAKER_FEE(self) -> float:

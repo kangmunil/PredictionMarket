@@ -75,7 +75,11 @@ class SwarmSystem:
         self.status_reporter = StatusReporter(filepath="data/dashboard_state.json")
         
         # New: Global Risk Manager
-        self.risk_manager = GlobalRiskManager()
+        self.risk_manager = GlobalRiskManager(
+            total_pnl_limit_pct=self.config.GLOBAL_DAILY_LOSS_LIMIT_PCT
+        )
+        self.risk_manager.strategy_max_trade_loss_pct = self.config.STRATEGY_MAX_TRADE_LOSS_PCT
+        self.risk_manager.strategy_cooldown_hours = self.config.STRATEGY_COOLDOWN_HOURS
         
         # Market Specialist (The "Brain" that learns from backtests)
         self.market_specialist = MarketSpecialist()
@@ -100,6 +104,8 @@ class SwarmSystem:
         self.running = True
         self.tasks = []
         self.notifier_task = None
+        self._shutdown_requested = False
+        self._shutdown_in_progress = False
         self.status_heartbeat_minutes = int(os.getenv("STATUS_HEARTBEAT_MINUTES", "30"))
         self.status_watch_interval = int(os.getenv("STATUS_WATCH_INTERVAL_SECONDS", "300"))
         self.pnl_alert_threshold = float(os.getenv("STATUS_PNL_ALERT_THRESHOLD", "5.0"))
@@ -202,9 +208,13 @@ class SwarmSystem:
         
         # Inject dependencies into Risk Manager
         self.risk_manager.set_dependencies(self.pnl_tracker, self.delta_tracker, self.bus)
+        self.pnl_tracker.set_trade_closed_hook(self.risk_manager.register_trade_outcome)
         self.risk_manager.start_of_day_equity = initial_capital
         
         # 1. News Scalper
+        enable_realtime_stream = os.getenv("ENABLE_WEBSOCKET", "true").lower() in (
+            "true", "1", "yes", "on"
+        )
         self.news_agent = OptimizedNewsScalper(
             news_api_key=os.getenv("NEWS_API_KEY"),
             tree_news_api_key=os.getenv("TREE_NEWS_API_KEY"),
@@ -220,7 +230,8 @@ class SwarmSystem:
             delta_tracker=self.delta_tracker,
             market_specialist=self.market_specialist,
             redis_client=self.redis,
-            risk_manager=self.risk_manager
+            risk_manager=self.risk_manager,
+            enable_realtime_stream=enable_realtime_stream,
         )
         
         # 1.1 Liquidity Sniper (Helper for News)
@@ -250,12 +261,20 @@ class SwarmSystem:
         logger.info(f"✅ Loaded StatArb pairs (filtered for valid condition_ids)")
 
         # 3. Elite Mimic
-        self.mimic_agent = EliteMimicAgent(
-            client=self.client,
-            signal_bus=self.bus,
-            budget_manager=self.budget_manager,
-            swarm_system=self
-        )
+        if self.config.ENABLE_ELITE_MIMIC:
+            try:
+                self.mimic_agent = EliteMimicAgent(
+                    client=self.client,
+                    signal_bus=self.bus,
+                    budget_manager=self.budget_manager,
+                    swarm_system=self
+                )
+            except Exception as exc:
+                logger.warning(f"⚠️ EliteMimic initialization failed; running without mimic: {exc}")
+                self.mimic_agent = None
+        else:
+            logger.info("ℹ️ EliteMimic disabled via ENABLE_ELITE_MIMIC.")
+            self.mimic_agent = None
 
         # 4. Pure Arb V2 (Global NegRisk Optimized)
         self.arb_agent = PureArbitrageV2(
@@ -280,6 +299,7 @@ class SwarmSystem:
             pnl_tracker=self.pnl_tracker,
             signal_bus=self.bus
         )
+        self.trend_agent.risk_manager = self.risk_manager
 
         # 6. Spread Scalper (HFT)
         self.spread_scalper = SpreadScalper(
@@ -287,6 +307,7 @@ class SwarmSystem:
             gamma_client=self.gamma_client,
             budget_manager=self.budget_manager
         )
+        self.spread_scalper.risk_manager = self.risk_manager
 
         # 5. Health Monitor
         # Use shared redis connection
@@ -1051,20 +1072,41 @@ class SwarmSystem:
 
             logger.info(f"🚀 Swarm 요원 가동 시작... (감시 키워드: {len(keywords)}개)")
 
-            # WebSocket control via environment variable
-            enable_websocket = os.getenv("ENABLE_WEBSOCKET", "true").lower() in ("true", "1", "yes", "on")
+            enable_websocket = os.getenv("ENABLE_WEBSOCKET", "true").lower() in (
+                "true", "1", "yes", "on"
+            )
+
+            bot_names = [
+                "NewsScalper",
+                "StatArb",
+                "PureArb",
+                "TrendFollower",
+                "SpreadScalper",
+                "HealthMonitor",
+                "DailyReport",
+                "StatusWatchdog",
+                "Heartbeat",
+                "DashboardTicker",
+                "LiquiditySniper",
+                "GlobalRiskMonitor",
+                "DashboardAPI",
+                "RevaluationWatchdog",
+                "MarketRanker",
+            ]
+            if self.mimic_agent:
+                bot_names.insert(2, "EliteMimic")
 
             if enable_websocket:
-                logger.info("📋 Starting 10 bots: PolyWS, NewsScalper, StatArb, EliteMimic, PureArb, TrendFollower, HealthMonitor, DailyReport, StatusWatchdog, Heartbeat")
+                bot_names.insert(1, "PolyWS")
+                logger.info("📋 Starting %d bots: %s", len(bot_names), ", ".join(bot_names))
             else:
                 logger.warning("⚠️ WebSocket DISABLED - Using REST API only (Set ENABLE_WEBSOCKET=true to enable)")
-                logger.info("📋 Starting 9 bots: NewsScalper, StatArb, EliteMimic, PureArb, TrendFollower, HealthMonitor, DailyReport, StatusWatchdog, Heartbeat")
+                logger.info("📋 Starting %d bots: %s", len(bot_names), ", ".join(bot_names))
 
             # 모든 에이전트를 동일한 루프에서 동시에 실행
             self.tasks = [
                 asyncio.create_task(self.news_agent.run(keywords=keywords, check_interval=300), name="NewsScalper"),
                 asyncio.create_task(self.stat_arb_agent.run(), name="StatArb"),
-                asyncio.create_task(self.mimic_agent.run(), name="EliteMimic"), # ✅ Re-enabled (Bug Fixed)
                 asyncio.create_task(self.arb_agent.run(), name="PureArb"),
                 asyncio.create_task(self.trend_agent.run(), name="TrendFollower"),
                 asyncio.create_task(self.spread_scalper.run(), name="SpreadScalper"), # HFT Module
@@ -1080,6 +1122,10 @@ class SwarmSystem:
                 asyncio.create_task(self.market_ranker.run_periodic_ranking(), name="MarketRanker"),
             ]
 
+            if self.mimic_agent:
+                # Insert mimic task near other strategy loops to preserve previous lifecycle order.
+                self.tasks.insert(2, asyncio.create_task(self.mimic_agent.run(), name="EliteMimic"))
+
             # Add WebSocket task only if enabled
             if enable_websocket:
                 self.tasks.insert(0, asyncio.create_task(self.client.start_ws(), name="PolyWS"))
@@ -1087,11 +1133,20 @@ class SwarmSystem:
             logger.info(f"✅ All {len(self.tasks)} bot tasks created successfully")
 
             try:
-                await asyncio.gather(*self.tasks)
-            except asyncio.CancelledError:
-                logger.info("🐝 Swarm System stopping...")
-            except Exception as e:
-                logger.error(f"❌ Critical error in swarm run: {e}", exc_info=True)
+                results = await asyncio.gather(*self.tasks, return_exceptions=True)
+                for task, result in zip(self.tasks, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        logger.info(
+                            "🐝 Task %s cancelled during shutdown path.",
+                            task.get_name()
+                        )
+                    elif isinstance(result, Exception):
+                        logger.error(
+                            "❌ Task %s ended with error: %s",
+                            task.get_name(),
+                            result,
+                            exc_info=result
+                        )
             finally:
                 await self.shutdown()
 
@@ -1239,7 +1294,7 @@ class SwarmSystem:
                     pnl_amt = (current_price - entry_price) * trade.size if current_price > 0 else 0.0
                     
                     active_trades.append({
-                        "symbol": trade.asset_name or trade.token_id[:10],
+                        "symbol": str(trade.token_id)[:10],
                         "side": trade.side,
                         "size": trade.size * entry_price, # Approximate USD size
                         "entry": entry_price,
@@ -1345,12 +1400,21 @@ class SwarmSystem:
 
     async def shutdown(self):
         """Gracefully stop all tasks and close resources"""
-        if not self.running and not self.tasks:
+        if self._shutdown_in_progress:
+            logger.info("🔁 SwarmSystem shutdown already in progress; skipping duplicate call.")
             return
-            
+
+        self._shutdown_in_progress = True
         logger.info("🎬 SwarmSystem: Initiating graceful shutdown...")
         self.running = False
         
+        shutdown_started = datetime.now()
+        stage_started = shutdown_started
+        task_timeout = int(os.getenv("SHUTDOWN_TASK_CANCEL_TIMEOUT", "12"))
+        notifier_timeout = int(os.getenv("SHUTDOWN_NOTIFIER_TIMEOUT", "6"))
+        agent_timeout = int(os.getenv("SHUTDOWN_AGENT_TIMEOUT", "20"))
+
+        logger.info("📋 Shutdown Stage 1/3: Cancelling background tasks and polling loops.")
         # 1. Cancel all background tasks
         for task in self.tasks:
             if not task.done():
@@ -1360,19 +1424,49 @@ class SwarmSystem:
 
         # 2. Wait for tasks to acknowledge cancellation
         if self.tasks:
-            await asyncio.gather(*self.tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*self.tasks, return_exceptions=True),
+                    timeout=task_timeout
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "⚠️ Task cancellation timed out after %ss; continuing shutdown.",
+                    task_timeout
+                )
+            stage_elapsed = (datetime.now() - stage_started).total_seconds()
+            logger.info("⏱️ Task cancellation phase completed in %.2fs", stage_elapsed)
             self.tasks.clear()
         
         if self.notifier_task:
             if self.notifier:
-                await self.notifier.stop()
+                stage_started = datetime.now()
+                try:
+                    await asyncio.wait_for(self.notifier.stop(), timeout=notifier_timeout)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "⚠️ notifier.stop() timed out after %ss; continuing shutdown.",
+                        notifier_timeout
+                    )
+                stage_elapsed = (datetime.now() - stage_started).total_seconds()
+                logger.info("⏱️ Notifier stop completed in %.2fs", stage_elapsed)
             with suppress(asyncio.CancelledError):
-                await self.notifier_task
+                with suppress(Exception):
+                    await asyncio.wait_for(self.notifier_task, timeout=notifier_timeout)
             self.notifier_task = None
 
         # 3. Clean up agents and clients
-        await self._shutdown_agents()
-        logger.info("👋 Swarm Disconnected")
+        logger.info("📋 Shutdown Stage 3/3: Closing agents and clients.")
+        stage_started = datetime.now()
+        try:
+            await asyncio.wait_for(self._shutdown_agents(), timeout=agent_timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "⚠️ Agent shutdown timed out after %ss; continuing shutdown.",
+                agent_timeout
+            )
+        logger.info("⏱️ Agent shutdown phase completed in %.2fs", (datetime.now() - stage_started).total_seconds())
+        logger.info("👋 Swarm Disconnected (total %.2fs)", (datetime.now() - shutdown_started).total_seconds())
 
     async def liquidate_trade(self, trade_id: str, reason: str = "Expert Audit Liquidation"):
         """
@@ -1527,6 +1621,12 @@ async def main(args):
 
     def _handle_signal():
         # Schedule shutdown on the loop
+        if system._shutdown_requested:
+            logger.warning("🛑 Second shutdown signal received. Forcing hard exit.")
+            os.kill(os.getpid(), signal.SIGKILL)
+            return
+
+        system._shutdown_requested = True
         logger.info("🛑 Shutdown signal received...")
         # Instead of creating a task that might be orphaned, 
         # we can just cancel the running tasks which will trigger 'finally' in run()
@@ -1572,4 +1672,3 @@ if __name__ == "__main__":
         asyncio.run(main(args))
     except KeyboardInterrupt:
         pass
-

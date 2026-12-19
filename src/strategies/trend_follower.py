@@ -7,9 +7,7 @@ from typing import List, Dict, Optional
 from decimal import Decimal
 
 from src.core.config import Config
-from src.core.config import Config
 from src.core.clob_client import PolyClient, MarketDelistedError
-from src.core.gamma_client import GammaClient
 from src.core.gamma_client import GammaClient
 from src.core.price_history_api import PolymarketHistoryAPI
 from src.news.news_aggregator import NewsAggregator
@@ -54,10 +52,12 @@ class SmartTrendFollower:
         
         # Strategy Params
         self.min_volume = 3000.0 # Lowered from 5000 to catch emerging trends
-        self.scan_interval = 300 # 5 minutes
+        self.scan_interval = 60 # 1 minute (Reduced from 5m for faster scalping)
         self.min_confidence = 0.75
         self.min_roi = 0.02 # 2% Minimum ROI to scalp
-        self.min_roi = 0.02 # 2% Minimum ROI to scalp
+        self.max_position = float(self.config.MAX_POSITION_SIZE)
+        self.close_retry_limit = 4
+        self.close_retry_base_delay_min = 2
         
         # Position Management
         self.state_file = "data/trend_follower_state.json"
@@ -65,7 +65,10 @@ class SmartTrendFollower:
 
         # Cache to avoid re-trading same trend immediately
         self.cooldowns: Dict[str, datetime] = {}
-        self.cooldown_duration = timedelta(hours=4)
+        # Unified duplicate-entry cooldown with NewsScalper (1h)
+        self.cooldown_duration = timedelta(hours=1)
+        self.close_failures: Dict[str, int] = {}
+        self.close_cooldowns: Dict[str, datetime] = {}
         
         self.is_running = True
 
@@ -110,8 +113,46 @@ class SmartTrendFollower:
         # Create list of IDs to remove after closing
         closed_ids = []
         state_changed = False
+
+        def _top_depth(order_book, close_side: str, levels: int = 5) -> float:
+            """
+            Compute depth from both LocalOrderBook objects and dict/list payloads.
+            close_side=SELL uses bids, close_side=BUY uses asks.
+            """
+            if not order_book:
+                return 0.0
+            side_key = 'bids' if close_side == 'SELL' else 'asks'
+            raw_levels = None
+            if isinstance(order_book, dict):
+                raw_levels = order_book.get(side_key, [])
+            elif hasattr(order_book, side_key):
+                raw_levels = getattr(order_book, side_key)
+
+            if not raw_levels:
+                return 0.0
+
+            if isinstance(raw_levels, dict):
+                # LocalOrderBook stores {price: size}; use best 5 levels by price priority.
+                sorted_levels = sorted(
+                    raw_levels.items(),
+                    key=lambda item: float(item[0]),
+                    reverse=(side_key == 'bids'),
+                )
+                return sum(float(size) for _, size in sorted_levels[:levels])
+
+            total = 0.0
+            for level in raw_levels[:levels]:
+                if isinstance(level, dict):
+                    level_size = level.get('size', 0.0)
+                else:
+                    level_size = getattr(level, 'size', 0.0)
+                try:
+                    total += float(level_size)
+                except (TypeError, ValueError):
+                    continue
+            return total
         
-        for token_id, pos in self.active_positions.items():
+        for token_id, pos in list(self.active_positions.items()):
             if pos.get('zombie'):
                 continue
             try:
@@ -134,146 +175,205 @@ class SmartTrendFollower:
             except Exception as e:
                 logger.error(f"Error fetching price for {token_id}: {e}")
                 continue
-                
-                entry_price = pos['entry_price']
-                side = pos['side']
-                
-                # Update High Water Mark for Trailing Stop
-                # pos['high_water_mark'] might not exist for old legacy positions
-                hwm = pos.get('high_water_mark', entry_price)
-                if side == "BUY":
-                    if current_price > hwm:
-                        pos['high_water_mark'] = current_price
-                        state_changed = True
-                        logger.info(f"📈 HWM Updated: {pos['market_question'][:30]} -> ${current_price:.4f}")
-                    pnl_pct = (current_price - entry_price) / entry_price
-                else: # SELL (Short)
-                    if current_price < hwm:
-                        pos['high_water_mark'] = current_price
-                        state_changed = True
-                    pnl_pct = (entry_price - current_price) / entry_price
-                
-                # --- Phase 8: Intelligent Signal Fetching ---
-                signal = None
-                if self.signal_bus:
-                    signal = await self.signal_bus.get_signal(token_id)
-                should_close = False
-                close_pct = 1.0 # Default: close 100%
-                reason = ""
-                
-                # 1. Partial Take Profit (10% Gain -> Sell 50%)
-                if pnl_pct >= 0.10 and not pos.get('partial_exit_hit'):
-                    logger.info(f"💰 Partial TP Triggered: {pos['market_question'][:30]} (+{pnl_pct*100:.1f}%)")
-                    should_close = True
-                    close_pct = 0.5
-                    reason = "Partial Take Profit (10%)"
-                    pos['partial_exit_hit'] = True
+
+            entry_price = pos['entry_price']
+            side = pos['side']
+            
+            # Update High Water Mark for Trailing Stop
+            # pos['high_water_mark'] might not exist for old legacy positions
+            hwm = pos.get('high_water_mark', entry_price)
+            if side == "BUY":
+                if current_price > hwm:
+                    pos['high_water_mark'] = current_price
                     state_changed = True
+                    logger.info(f"📈 HWM Updated: {pos['market_question'][:30]} -> ${current_price:.4f}")
+                pnl_pct = (current_price - entry_price) / entry_price
+            else: # SELL (Short)
+                if current_price < hwm:
+                    pos['high_water_mark'] = current_price
+                    state_changed = True
+                pnl_pct = (entry_price - current_price) / entry_price
+            
+            # --- Phase 8: Intelligent Signal Fetching ---
+            signal = None
+            if self.signal_bus:
+                signal = await self.signal_bus.get_signal(token_id)
+            should_close = False
+            close_pct = 1.0 # Default: close 100%
+            reason = ""
+            
+            # 1. Partial Take Profit (10% Gain -> Sell 50%)
+            if pnl_pct >= 0.10 and not pos.get('partial_exit_hit'):
+                logger.info(f"💰 Partial TP Triggered: {pos['market_question'][:30]} (+{pnl_pct*100:.1f}%)")
+                should_close = True
+                close_pct = 0.5
+                reason = "Partial Take Profit (10%)"
+                pos['partial_exit_hit'] = True
+                state_changed = True
 
-                # 2. Main Take Profit (25% Gain -> Exit Full)
-                elif pnl_pct >= 0.25:
-                    should_close = True
-                    reason = f"Full Take Profit (+{pnl_pct*100:.1f}%)"
+            # 2. Main Take Profit (25% Gain -> Exit Full)
+            elif pnl_pct >= 0.25:
+                should_close = True
+                reason = f"Full Take Profit (+{pnl_pct*100:.1f}%)"
+            
+            # 2a. Phase 8: Sentiment-Driven Emergency Exit
+            elif signal and signal.sentiment_score < -0.6:
+                should_close = True
+                reason = f"Emergency Sentiment Exit (Score: {signal.sentiment_score:.2f})"
+            
+            # 2b. Phase 8: Endgame Awareness Exit (< 15m to expiry)
+            elif signal and signal.metadata.get('expiry', {}).get('phase') == 'ENDGAME':
+                should_close = True
+                reason = "Endgame Phase Exit (Liquidity Protection)"
                 
-                # 2a. Phase 8: Sentiment-Driven Emergency Exit
-                elif signal and signal.sentiment_score < -0.6:
-                    should_close = True
-                    reason = f"Emergency Sentiment Exit (Score: {signal.sentiment_score:.2f})"
-                
-                # 2b. Phase 8: Endgame Awareness Exit (< 15m to expiry)
-                elif signal and signal.metadata.get('expiry', {}).get('phase') == 'ENDGAME':
-                    should_close = True
-                    reason = "Endgame Phase Exit (Liquidity Protection)"
-                    
-                # 3. Trailing Stop (Volatility-Adjusted in Phase 8)
-                elif side == "BUY" and hwm > entry_price:
-                    # Default 5.0%, but adapt to market regime
-                    trail_pct_threshold = 0.05
-                    if signal:
-                        if signal.spread_regime == "EFFICIENT":
-                            trail_pct_threshold = 0.025 # Tighten to lock gains
-                        elif signal.spread_regime == "INEFFICIENT":
-                            trail_pct_threshold = 0.075 # Give more room
-                            
-                    trail_pct = (hwm - current_price) / hwm
-                    if trail_pct >= trail_pct_threshold:
-                        should_close = True
-                        reason = f"Volatility-Adjusted Trailing Stop ({trail_pct*100:.1f}% vs {trail_pct_threshold*100:.1f}%)"
-
-                # 4. Traditional Stop Loss (-10%)
-                elif pnl_pct <= -0.10:
-                    should_close = True
-                    reason = f"Hard Stop Loss ({pnl_pct*100:.1f}%)"
-                    
-                # 5. Time Limit (48h)
-                elif datetime.now() - datetime.fromisoformat(pos['timestamp']) > timedelta(hours=48):
-                    should_close = True
-                    reason = "Time Limit (48h)"
-                    
-                if should_close:
-                    logger.info(f"🔄 Executing Exit: {pos['market_question'][:30]} | Reason: {reason} | Amount: {close_pct*100:.0f}%")
-                    
-                    close_side = "SELL" if side == "BUY" else "BUY"
-                    shares_to_close = pos['size'] * close_pct
-                    
-                    if not self.config.DRY_RUN:
-                        close_amount_usd = shares_to_close * current_price
+            # 3. Trailing Stop (Volatility-Adjusted in Phase 8)
+            elif side == "BUY" and hwm > entry_price:
+                # Default 5.0%, but adapt to market regime
+                trail_pct_threshold = 0.05
+                if signal:
+                    if signal.spread_regime == "EFFICIENT":
+                        trail_pct_threshold = 0.025 # Tighten to lock gains
+                    elif signal.spread_regime == "INEFFICIENT":
+                        trail_pct_threshold = 0.075 # Give more room
                         
-                        # 🛡️ Dust Protection: Skip if value < Minimum
-                        if close_amount_usd < self.client.min_order_value:
-                            logger.warning(f"      ⚠️ Cannot Close: Value ${close_amount_usd:.2f} < ${self.client.min_order_value:.2f} min. Marking as 'Zombie' to ignore.")
-                            pos['zombie'] = True
-                            state_changed = True
-                            continue
+                trail_pct = (hwm - current_price) / hwm
+                if trail_pct >= trail_pct_threshold:
+                    should_close = True
+                    reason = f"Volatility-Adjusted Trailing Stop ({trail_pct*100:.1f}% vs {trail_pct_threshold*100:.1f}%)"
 
-                        # --- Phase 8: Liquidity-Aware Execution Pre-check ---
-                        try:
-                            ob = await self.client.get_order_book(token_id)
-                            # Check top 5 levels of depth
-                            side_key = 'bids' if close_side == 'SELL' else 'asks'
-                            top_depth = sum(float(level['size']) for level in ob.get(side_key, [])[:5])
-                            
-                            if shares_to_close > top_depth * 0.5 and top_depth > 0:
-                                logger.warning(f"      ⚠️ High Slippage Risk: Position {shares_to_close:.1f} > 50% Top Depth {top_depth:.1f}")
-                                # In a real bot, we might choose to split the order here. 
-                                # For now, we proceed but log the warning.
-                        except Exception as nle:
-                            logger.debug(f"      Note: Could not fetch depth for liquidity analysis: {nle}")
+            # 4. Traditional Stop Loss (-8%)
+            elif pnl_pct <= -0.08:
+                should_close = True
+                reason = f"Hard Stop Loss ({pnl_pct*100:.1f}%)"
+                
+            # 5. Time Limit (48h)
+            elif datetime.now() - datetime.fromisoformat(pos['timestamp']) > timedelta(hours=48):
+                should_close = True
+                reason = "Time Limit (48h)"
+                
+            if should_close:
+                logger.info(f"🔄 Executing Exit: {pos['market_question'][:30]} | Reason: {reason} | Amount: {close_pct*100:.0f}%")
 
-                        resp = await self.client.place_limit_order_with_slippage_protection(
-                            token_id=token_id,
-                            side=close_side,
-                            amount=close_amount_usd,
-                            size=shares_to_close, # Explicitly pass shares
-                            target_price=current_price
+                if self._is_close_cooldown(token_id):
+                    logger.debug(f"⏭️ Close retry cooldown active for {token_id}")
+                    continue
+
+                close_side = "SELL" if side == "BUY" else "BUY"
+                shares_to_close = pos['size'] * close_pct
+                
+                if not self.config.DRY_RUN:
+                    close_amount_usd = shares_to_close * current_price
+                    
+                    # 🛡️ Dust Protection: Skip if value < Minimum
+                    if close_amount_usd < self.client.min_order_value:
+                        logger.warning(f"      ⚠️ Cannot Close: Value ${close_amount_usd:.2f} < ${self.client.min_order_value:.2f} min. Marking as 'Zombie' to ignore.")
+                        pos['zombie'] = True
+                        state_changed = True
+                        continue
+
+                    # --- Phase 8: Liquidity-Aware Execution Pre-check ---
+                    try:
+                        ob = await self.client.get_order_book(token_id)
+                        top_depth = _top_depth(ob, close_side, levels=5)
+
+                        if shares_to_close > top_depth * 0.5 and top_depth > 0:
+                            logger.warning(f"      ⚠️ High Slippage Risk: Position {shares_to_close:.1f} > 50% Top Depth {top_depth:.1f}")
+                            # In a real bot, we might choose to split the order here. 
+                            # For now, we proceed but log the warning.
+                    except Exception as nle:
+                        logger.debug(f"      Note: Could not fetch depth for liquidity analysis: {nle}")
+
+                    resp = await self.client.place_limit_order_with_slippage_protection(
+                        token_id=token_id,
+                        side=close_side,
+                        amount=close_amount_usd,
+                        size=shares_to_close, # Explicitly pass shares
+                        target_price=current_price
+                    )
+                    parsed_close = self._parse_order_response(resp)
+                    if not parsed_close:
+                        self._record_close_failure(token_id, reason)
+                        logger.warning(
+                            f"      ⚠️ Exit order rejected/invalid for {token_id[:16]}... Reason: {reason} | Raw: {resp}"
                         )
-                        if resp:
-                            logger.info(f"      ✅ Part/Full Closed: {reason}")
-                            if close_pct >= 1.0:
-                                closed_ids.append(token_id)
-                            else:
-                                pos['size'] -= shares_to_close
-                                state_changed = True
+                        continue
+
+                    filled_shares = min(shares_to_close, parsed_close["filled"])
+                    if filled_shares <= 0:
+                        self._record_close_failure(token_id, reason)
+                        logger.warning(f"      ⚠️ Exit filled size is 0 for {token_id[:16]}...")
+                        continue
+
+                    self._clear_close_failure(token_id)
+                    logger.info(
+                        f"      ✅ Part/Full Closed: {reason} | Filled: {filled_shares:.4f}/{shares_to_close:.4f} @ {parsed_close['price']:.4f}"
+                    )
+                    remaining = pos['size'] - filled_shares
+                    if remaining <= 0 or close_pct >= 1.0 and filled_shares >= shares_to_close * 0.98:
+                        closed_ids.append(token_id)
                     else:
-                        logger.info(f"      📝 [DRY RUN] Would Close {close_pct*100:.0f}%: {reason}")
-                        if close_pct >= 1.0:
-                            closed_ids.append(token_id)
-                            if self.pnl_tracker and pos.get('pnl_tid'):
-                                self.pnl_tracker.record_exit(pos['pnl_tid'], current_price, reason=reason)
-                        else:
-                            pos['size'] -= shares_to_close
-                            state_changed = True
-                            
-            except Exception as e:
-                logger.error(f"Error managing position {token_id}: {e}")
+                        pos['size'] = remaining
+                        state_changed = True
+                else:
+                    logger.info(f"      📝 [DRY RUN] Would Close {close_pct*100:.0f}%: {reason}")
+                    self._clear_close_failure(token_id)
+                    if close_pct >= 1.0:
+                        closed_ids.append(token_id)
+                        if self.pnl_tracker and pos.get('pnl_tid'):
+                            self.pnl_tracker.record_exit(pos['pnl_tid'], current_price, reason=reason)
+                    else:
+                        pos['size'] -= shares_to_close
+                        state_changed = True
                 
         # Remove closed positions
         for tid in closed_ids:
             self.active_positions.pop(tid, None)
             state_changed = True
-            
+
         if state_changed:
             self._save_state()
+
+    def _close_key(self, token_id: str) -> str:
+        return f"close:{token_id}"
+
+    def _is_close_cooldown(self, token_id: str) -> bool:
+        now = datetime.now()
+        close_key = self._close_key(token_id)
+        retry_until = self.close_cooldowns.get(close_key)
+        if retry_until and now < retry_until:
+            return True
+        if retry_until and now >= retry_until:
+            self.close_cooldowns.pop(close_key, None)
+            return False
+        return False
+
+    def _record_close_failure(self, token_id: str, reason: str):
+        close_key = self._close_key(token_id)
+        retry_count = self.close_failures.get(close_key, 0) + 1
+        self.close_failures[close_key] = retry_count
+        if retry_count >= self.close_retry_limit:
+            # Escalate delay after repeated failures
+            delay_minutes = self.close_retry_base_delay_min * min(12, retry_count)
+            logger.warning(
+                "      ⚠️ Close failure retry limit reached (%s failures) for %s: %s. Retrying in %dm.",
+                retry_count,
+                token_id[:16],
+                reason,
+                delay_minutes,
+            )
+        else:
+            logger.warning(
+                "      ⚠️ Close retry #%d scheduled for %s: %s",
+                retry_count,
+                token_id[:16],
+                reason,
+            )
+        self.close_cooldowns[close_key] = datetime.now() + timedelta(minutes=self.close_retry_base_delay_min * retry_count)
+
+    def _clear_close_failure(self, token_id: str):
+        close_key = self._close_key(token_id)
+        self.close_failures.pop(close_key, None)
+        self.close_cooldowns.pop(close_key, None)
 
     async def _sync_with_account(self):
         """Sync local state with actual Polymarket account positions"""
@@ -313,7 +413,7 @@ class SmartTrendFollower:
                             token_id, 
                             "BUY", 
                             float(lp.get('avgPrice', 0.5)), 
-                            size,
+                            size * float(lp.get('avgPrice', 0.5)),
                             metadata=meta
                         )
                         self.active_positions[token_id]['pnl_tid'] = tid
@@ -485,6 +585,51 @@ class SmartTrendFollower:
         except Exception as e:
             logger.debug(f"Error scanning {market.get('question', 'unknown')}: {e}")
 
+    @staticmethod
+    def _parse_order_response(order_response) -> Optional[Dict[str, float]]:
+        if not isinstance(order_response, dict):
+            return None
+
+        order_id = (
+            order_response.get("orderID")
+            or order_response.get("orderId")
+            or order_response.get("order_id")
+            or order_response.get("id")
+        )
+        if not order_id:
+            return None
+
+        try:
+            filled = float(order_response.get("filled", 0))
+        except (TypeError, ValueError):
+            filled = 0.0
+
+        if filled <= 0:
+            return None
+
+        filled_by_size = order_response.get("size")
+        if filled <= 0 and filled_by_size:
+            try:
+                filled = float(filled_by_size)
+            except (TypeError, ValueError):
+                filled = 0.0
+            if filled <= 0:
+                return None
+
+        try:
+            price = float(order_response.get("price", 0))
+        except (TypeError, ValueError):
+            price = 0.0
+
+        if price <= 0:
+            return None
+
+        return {
+            "order_id": str(order_id),
+            "filled": filled,
+            "price": price,
+        }
+
     async def _analyze_scalp_candidate(self, market):
             condition_id = market.get('condition_id') or market.get('conditionId')
             if not condition_id: return
@@ -521,6 +666,7 @@ class SmartTrendFollower:
                 momentum = (current_price - prev_price) / prev_price
                 
                 # Scalp Signal: Strong Breakout (>1% move recently)
+                # Scalp Signal: Strong Breakout (>1% move recently)
                 if momentum > 0.01 and 0.02 < current_price < 0.85: 
                      logger.info(f"   🚀 SCALP SIGNAL: {market.get('question')} | Mom: {momentum*100:.1f}%")
                      
@@ -545,7 +691,7 @@ class SmartTrendFollower:
                      # Use aggressive limit (target = current * 1.01)
                      target_price = round(current_price * 1.01, 3)
                      
-                     await self.client.place_limit_order_with_slippage_protection(
+                     order_result = await self.client.place_limit_order_with_slippage_protection(
                          token_id=token_id,
                          side="BUY",
                          amount=self.client.min_order_value, # Automatically matches config
@@ -553,11 +699,24 @@ class SmartTrendFollower:
                          max_slippage_pct=3.0, # Low liquidity tolerance
                          target_price=target_price
                      )
+
+                     parsed_order = self._parse_order_response(order_result)
+                     if not parsed_order:
+                         logger.warning(
+                             "      ❌ SCALP ORDER REJECTED: %s, skipping position record",
+                             token_id,
+                         )
+                         self.cooldowns[condition_id] = datetime.now()
+                         return
+
+                     # Estimate from confirmed live order.
+                     entry_price = parsed_order.get("price", current_price)
+                     size = parsed_order.get("filled", 5.0 / (current_price or 0.5))
                      
                      # Record position with aggressive take profit
                      self.active_positions[token_id] = {
-                        'entry_price': current_price,
-                        'size': 5.0 / current_price, # shares estimated
+                        'entry_price': entry_price,
+                        'size': size, # shares estimated
                         'market_question': market.get('question'),
                         'condition_id': condition_id,
                         'timestamp': datetime.now().isoformat(),
@@ -569,12 +728,22 @@ class SmartTrendFollower:
                      
                      # Cooldown
                      self.cooldowns[condition_id] = datetime.now()
+                else:
+                    if momentum <= 0.01:
+                         logger.debug(f"   ⏭️ Rejected {token_id[:8]}: Low momentum {momentum*100:.2f}%")
+                    elif not (0.02 < current_price < 0.85):
+                         logger.debug(f"   ⏭️ Rejected {token_id[:8]}: Price {current_price:.2f} out of range")
                      
             except Exception as e:
                 logger.error(f"Error scanning scalp candidate {token_id}: {e}")
 
     async def _execute_trend_trade(self, token_id: str, side: str, market: dict, impact):
         """Execute the trade via CLOB with positions tracking"""
+        if hasattr(self, "risk_manager") and self.risk_manager and hasattr(self.risk_manager, "can_trade_strategy"):
+            if not self.risk_manager.can_trade_strategy("trend_follower"):
+                logger.warning("      🧊 Trend entry blocked by strategy cooldown")
+                return
+
         amount = self.max_position
         
         # Budget Check
@@ -587,39 +756,46 @@ class SmartTrendFollower:
         logger.info(f"🚀 TREND EXECUTION: {side} ${amount} on {market['question'][:30]} (Target: {impact.suggested_price})")
         
         if not self.config.DRY_RUN:
-            try:
-                # Use Limit Order with Slippage Protection + AI Target Price
-                resp = await self.client.place_limit_order_with_slippage_protection(
-                    token_id=token_id, 
-                    side=side.upper(), 
-                    amount=amount,
-                    target_price=float(impact.suggested_price)
-                )
-                
-                if resp:
-                    logger.info(f"      ✅ Filled: {resp.get('filled')} shares @ ${resp.get('price')}")
+                try:
+                    # Use Limit Order with Slippage Protection + AI Target Price
+                    resp = await self.client.place_limit_order_with_slippage_protection(
+                        token_id=token_id, 
+                        side=side.upper(), 
+                        amount=amount,
+                        target_price=float(impact.suggested_price)
+                    )
+                    parsed_order = self._parse_order_response(resp)
+                    if not parsed_order:
+                        logger.warning("      ❌ Trade failed: invalid or unfilled order result")
+                        # Release budget if failed
+                        if self.budget_manager:
+                            await self.budget_manager.release_allocation("trend_follower", alloc, Decimal(str(amount)))
+                        condition_id = market.get("condition_id") or market.get("conditionId")
+                        if condition_id:
+                            self._set_cooldown(condition_id)
+                        return
+
+                    logger.info(
+                        f"      ✅ Filled: {parsed_order.get('filled')} shares @ ${parsed_order.get('price')}"
+                    )
                     
                     # Track Position
                     self.active_positions[token_id] = {
-                        "entry_price": float(resp.get('price')),
-                        "size": float(resp.get('filled')),
+                        "entry_price": float(parsed_order.get("price")),
+                        "size": float(parsed_order.get("filled")),
                         "side": side.upper(),
                         "market_question": market.get('question'),
                         "timestamp": datetime.now().isoformat(),
                         "target_price": float(impact.suggested_price),
-                        "high_water_mark": float(resp.get('price'))
+                        "high_water_mark": float(parsed_order.get("price"))
                     }
                     self._save_state()
-                else:
-                    logger.warning("      ❌ Trade failed (no fill)")
-                    # Release budget if failed
+                    self._clear_close_failure(token_id)
+
+                except Exception as e:
+                    logger.error(f"      ❌ Execution Failed: {e}")
                     if self.budget_manager:
                         await self.budget_manager.release_allocation("trend_follower", alloc, Decimal(str(amount)))
-
-            except Exception as e:
-                logger.error(f"      ❌ Execution Failed: {e}")
-                if self.budget_manager:
-                    await self.budget_manager.release_allocation("trend_follower", alloc, Decimal(str(amount)))
         else:
             logger.info(f"      📝 [DRY RUN] Would {side} ${amount} at target ${impact.suggested_price}")
             # Mock position tracking for dry run

@@ -160,6 +160,7 @@ class HealthMonitor:
         self.max_budget_utilization = 0.90  # 90%
         self.min_win_rate = 0.50  # 50%
         self.max_daily_loss = Decimal("100")  # $100
+        self.api_error_block_threshold = 10
 
         # Alert cooldowns (prevent spam)
         self.alert_cooldowns: Dict[str, datetime] = {}
@@ -171,7 +172,10 @@ class HealthMonitor:
             start_http_server(self.metrics_port, addr=self.metrics_addr)
             logger.info(f"📊 Prometheus metrics server started on {self.metrics_addr}:{self.metrics_port}")
         except Exception as e:
-            logger.error(f"Failed to start Prometheus server: {e}")
+            if isinstance(e, PermissionError) or getattr(e, "errno", None) == 1:
+                logger.warning(f"⚠️ Skipping Prometheus metrics server due environment restriction: {e}")
+            else:
+                logger.error(f"Failed to start Prometheus server: {e}")
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -192,6 +196,8 @@ class HealthMonitor:
         logger.info(f"   Check Interval: {check_interval_seconds}s")
         logger.info(f"   Slack Alerts: {'Enabled' if self.slack_webhook_url else 'Disabled'}")
         logger.info(f"   Discord Alerts: {'Enabled' if self.discord_webhook_url else 'Disabled'}")
+        if not self.redis:
+            logger.warning("⚠️ HealthMonitor running in degraded mode: Redis unavailable.")
 
         self.start_metrics_server()
 
@@ -252,26 +258,16 @@ class HealthMonitor:
 
         # Budget metrics
         if self.budget_manager:
-            balances = await self.budget_manager.get_balances()
-            total_capital = sum(balances.values())
-            available_capital = sum(
-                v for k, v in balances.items()
-                if k != 'total' and k != 'reserve'
-            )
-
-            # Get allocated capital
-            allocations_key = "budget:allocations"
-            allocated_count = await self.redis.hlen(allocations_key)
-            allocated_capital = Decimal("0")
-
-            if allocated_count > 0:
-                allocations = await self.redis.hgetall(allocations_key)
-                for alloc_data in allocations.values():
-                    try:
-                        alloc_info = json.loads(alloc_data)
-                        allocated_capital += Decimal(str(alloc_info.get('amount', 0)))
-                    except:
-                        pass
+            try:
+                status = await self.budget_manager.get_status()
+                total_capital = Decimal(str(status.get("total_capital", 0)))
+                available_capital = Decimal(str(status.get("available", 0)))
+                allocated_capital = max(total_capital - available_capital, Decimal("0"))
+            except Exception:
+                logger.debug("Failed to read budget manager status; defaulting to zero", exc_info=True)
+                total_capital = Decimal("0")
+                allocated_capital = Decimal("0")
+                available_capital = Decimal("0")
 
             utilization_pct = float(allocated_capital / total_capital * 100) if total_capital > 0 else 0
         else:
@@ -305,11 +301,12 @@ class HealthMonitor:
         pnl_today = await self.get_pnl_today()
 
         # Redis connection
-        try:
-            await self.redis.ping()
-            redis_connected = True
-        except:
-            redis_connected = False
+        redis_connected = bool(self.redis)
+        if self.redis:
+            try:
+                await self.redis.ping()
+            except Exception:
+                redis_connected = False
 
         return HealthMetrics(
             timestamp=datetime.now(),
@@ -417,6 +414,21 @@ class HealthMonitor:
                 details={'pnl': float(metrics.pnl_today)}
             ))
 
+        # 8. External API outage protection (block new entries, keep exits alive)
+        if metrics.api_errors_last_minute >= self.api_error_block_threshold:
+            if self.budget_manager and hasattr(self.budget_manager, "set_entry_block"):
+                self.budget_manager.set_entry_block("api_outage", minutes=15)
+            alerts.append(Alert(
+                severity="critical",
+                category="api",
+                message=(
+                    f"API outage suspected: {metrics.api_errors_last_minute} errors/min. "
+                    "New entries blocked for 15m."
+                ),
+                timestamp=datetime.now(),
+                details={"api_errors_last_minute": metrics.api_errors_last_minute},
+            ))
+
         # Filter out cooldown-suppressed alerts
         filtered_alerts = []
         for alert in alerts:
@@ -511,6 +523,9 @@ class HealthMonitor:
 
     async def save_metrics_to_redis(self, metrics: HealthMetrics):
         """Save metrics to Redis for dashboard queries"""
+        if not self.redis:
+            return
+
         key = "health:latest"
         await self.redis.set(key, json.dumps(metrics.to_dict()))
 
@@ -531,6 +546,9 @@ class HealthMonitor:
         """Get list of active bots (from heartbeats)"""
         # Bots write heartbeats to Redis every 30s
         # If heartbeat > 60s old, consider crashed
+        if not self.redis:
+            return []
+
         bots = []
         pattern = "heartbeat:*"
 
@@ -552,6 +570,9 @@ class HealthMonitor:
 
     async def get_crashed_bots(self) -> List[str]:
         """Get list of crashed bots (stale heartbeats)"""
+        if not self.redis:
+            return []
+
         crashed = []
         pattern = "heartbeat:*"
 
@@ -573,6 +594,9 @@ class HealthMonitor:
 
     async def get_error_count_last_hour(self) -> int:
         """Count errors logged in last hour"""
+        if not self.redis:
+            return 0
+
         key = "errors:timeseries"
         cutoff = time.time() - 3600
 
@@ -584,6 +608,9 @@ class HealthMonitor:
 
     async def get_rate_limit_violations(self) -> int:
         """Count rate limit hits today"""
+        if not self.redis:
+            return 0
+
         key = "metrics:rate_limit_hits"
         try:
             count = await self.redis.get(key)
@@ -593,6 +620,9 @@ class HealthMonitor:
 
     async def get_api_errors_last_minute(self) -> int:
         """Count API errors in last minute"""
+        if not self.redis:
+            return 0
+
         key = "errors:api:timeseries"
         cutoff = time.time() - 60
 
@@ -604,6 +634,9 @@ class HealthMonitor:
 
     async def get_trade_count_today(self) -> int:
         """Get number of trades executed today"""
+        if not self.redis:
+            return 0
+
         key = "metrics:trades_today"
         try:
             count = await self.redis.get(key)
@@ -613,6 +646,9 @@ class HealthMonitor:
 
     async def get_wins_today(self) -> int:
         """Get number of winning trades today"""
+        if not self.redis:
+            return 0
+
         key = "metrics:wins_today"
         try:
             count = await self.redis.get(key)
@@ -622,6 +658,9 @@ class HealthMonitor:
 
     async def get_pnl_today(self) -> Decimal:
         """Get profit/loss for today"""
+        if not self.redis:
+            return Decimal("0")
+
         key = "metrics:pnl_today"
         try:
             pnl = await self.redis.get(key)
@@ -659,6 +698,9 @@ async def get_health_monitor(
 
 async def record_heartbeat(redis, bot_name: str):
     """Record bot heartbeat (call every 30s from each bot)"""
+    if not redis:
+        return
+
     key = f"heartbeat:{bot_name}"
     await redis.set(key, time.time())
 
@@ -666,6 +708,9 @@ async def record_heartbeat(redis, bot_name: str):
 async def record_error(redis, category: str, message: str):
     """Record error for monitoring"""
     # Update Prometheus
+    if not redis:
+        return
+
     PROM_API_ERRORS.labels(service=category, error_type=message[:20]).inc()
 
     # Add to general error timeseries
@@ -684,6 +729,9 @@ async def record_error(redis, category: str, message: str):
 
 async def record_trade(redis, success: bool, pnl: Decimal, strategy: str = "unknown"):
     """Record trade outcome for monitoring (Redis only, Prometheus handled by PnLTracker)"""
+    if not redis:
+        return
+
     # Increment trade counter
     await redis.incr("metrics:trades_today")
 

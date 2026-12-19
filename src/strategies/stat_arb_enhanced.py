@@ -19,10 +19,11 @@ import asyncio
 import logging
 import numpy as np
 import pandas as pd
-from typing import List, Tuple, Dict, Optional
+from typing import Any, List, Tuple, Dict, Optional
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
+from contextlib import suppress
 
 # Statistical testing
 from statsmodels.tsa.stattools import adfuller, coint
@@ -30,6 +31,7 @@ from statsmodels.tsa.vector_ar.vecm import coint_johansen
 from scipy import stats
 
 from src.core.clob_client import PolyClient
+from src.core.config import Config
 from src.core.decision_logger import DecisionLogger
 from src.core.aggression import seconds_to_expiry, aggression_profile
 from src.core.gamma_client import GammaClient
@@ -69,6 +71,7 @@ class TradingSignal:
     position_size: Decimal
     expected_half_life: float
     entry_reason: str
+    category: str = "crypto"
 
     def __repr__(self):
         return (
@@ -102,6 +105,7 @@ class EnhancedStatArbStrategy:
         risk_manager = None,
     ):
         self.client = client
+        self.config = Config()
         self.gamma = GammaClient()
         self.budget_manager = budget_manager
         self.signal_bus = signal_bus # Hive Mind Connection
@@ -126,6 +130,8 @@ class EnhancedStatArbStrategy:
         self.max_cointegration_pvalue = 0.10  # Relaxed from 0.05 to 0.10 for better signaling
         self.min_correlation = 0.6            # Correlation > 0.6
         self.max_half_life_days = 14          # Reject if half-life > 2 weeks
+        self.block_synthetic_history = self.config.STATARB_BLOCK_SYNTHETIC_HISTORY
+        self.proxy_max_expiry_diff_hours = max(1, int(self.config.STATARB_PROXY_MAX_EXPIRY_DIFF_HOURS))
 
         # Position management
         self.max_position_size = Decimal("100")  # $100 per leg
@@ -150,24 +156,101 @@ class EnhancedStatArbStrategy:
         condition_id_b: str,
         pair_name: str,
         category: str = "general"
-    ):
+    ) -> bool:
         """Add a pair to monitor for stat arb opportunities"""
         cooldown_until = self.disabled_pairs.get(pair_name)
         if cooldown_until and cooldown_until > datetime.now():
             logger.info(f"⏳ Skipping re-add of disabled pair {pair_name} until {cooldown_until:%H:%M}")
-            return
-        self.pairs.append((condition_id_a, condition_id_b, pair_name, category))
-        self.pair_groups[pair_name] = (category or "DEFAULT").upper()
+            return False
+
+        normalized_category = category or "general"
+        existing_idx = next((idx for idx, pair in enumerate(self.pairs) if pair[2] == pair_name), None)
+
+        if existing_idx is None:
+            self.pairs.append((condition_id_a, condition_id_b, pair_name, normalized_category))
+            logger.info(f"📊 Added pair: {pair_name} ({normalized_category})")
+            changed = True
+        else:
+            old_a, old_b, _, old_category = self.pairs[existing_idx]
+            if old_a == condition_id_a and old_b == condition_id_b and old_category == normalized_category:
+                return False
+            self.pairs[existing_idx] = (condition_id_a, condition_id_b, pair_name, normalized_category)
+            # Force fresh analysis when live condition IDs rotate.
+            self.pair_metrics_cache.pop(pair_name, None)
+            self.last_analysis.pop(pair_name, None)
+            logger.info(
+                "🔁 Updated pair %s (%s) CID rollover detected",
+                pair_name,
+                normalized_category,
+            )
+            changed = True
+
+        self.pair_groups[pair_name] = normalized_category.upper()
         
         # Load category thresholds
         from src.strategies.stat_arb_config import get_thresholds
-        thresholds = get_thresholds(category or "crypto")
+        thresholds = get_thresholds(normalized_category or "crypto")
         self.min_data_points = max(self.min_data_points, thresholds.get("min_data_points", 30))
-        
-        logger.info(f"📊 Added pair: {pair_name} ({category}) | Min Points: {self.min_data_points}")
+        logger.info(f"   ↳ Min Points: {self.min_data_points}")
+        return changed
 
     def _resolve_pair_group(self, pair_name: str) -> str:
         return self.pair_groups.get(pair_name, "DEFAULT")
+
+    def _analysis_interval_for_pair(self, pair_name: str, category: str) -> timedelta:
+        """Dynamic freshness window: short-dated markets need faster re-analysis."""
+        category_key = (category or "").lower()
+        pair_key = (pair_name or "").lower()
+        if "15m" in pair_key or category_key in {"crypto_15m", "15m"}:
+            return timedelta(minutes=5)
+        if category_key in {"proxy_peg"}:
+            return timedelta(minutes=15)
+        return timedelta(hours=1)
+
+    @staticmethod
+    def _safe_track_entry(
+        pnl_tracker,
+        strategy: str,
+        token_id: str,
+        side: str,
+        price: float,
+        trade_size: float,
+        metadata: Optional[dict] = None,
+    ) -> Optional[str]:
+        """
+        Backward-compatible PnL tracker recorder.
+        Some environments expose legacy signature (price,size,metadata),
+        newer ones expose notional_usd/shares.
+        """
+        if pnl_tracker is None:
+            return None
+
+        shares = (trade_size / price) if price > 0 else 0.0
+        legacy_payload = dict(
+            strategy=strategy,
+            token_id=token_id,
+            side=side,
+            price=float(price),
+            size=float(trade_size),
+            metadata=metadata or {},
+        )
+        enriched_payload = dict(
+            legacy_payload,
+            notional_usd=float(trade_size),
+            shares=float(shares),
+        )
+
+        try:
+            return pnl_tracker.record_entry(**enriched_payload)
+        except TypeError:
+            return pnl_tracker.record_entry(
+                strategy=strategy,
+                token_id=token_id,
+                side=side,
+                price=float(price),
+                size=float(trade_size),
+                metadata=metadata,
+            )
 
     @staticmethod
     def _entry_sides(action: str) -> Tuple[str, str]:
@@ -209,6 +292,120 @@ class EnhancedStatArbStrategy:
         multiplier = max(self._spread_multiplier(regime_a), self._spread_multiplier(regime_b))
         return multiplier, regime_a, regime_b
 
+    @staticmethod
+    def _extract_order_price(order_result: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not isinstance(order_result, dict):
+            return None
+        for key in ("price", "avg_price", "avgPrice", "fill_price", "filled_price"):
+            value = order_result.get(key)
+            if value is None:
+                continue
+            try:
+                price = float(value)
+            except (TypeError, ValueError):
+                continue
+            if price > 0:
+                return price
+        return None
+
+    @staticmethod
+    def _parse_order_response(order_result: Any) -> Optional[Dict[str, float]]:
+        def _to_float(value: Any) -> Optional[float]:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        def _get_field(src: Any, *keys: str) -> Any:
+            if src is None:
+                return None
+            if isinstance(src, dict):
+                for key in keys:
+                    if key in src:
+                        value = src[key]
+                        if value is not None:
+                            return value
+                return None
+            for key in keys:
+                value = getattr(src, key, None)
+                if value is not None:
+                    return value
+            return None
+
+        def _to_candidates(src: Any) -> Dict[str, Any]:
+            return {
+                "orderID": _get_field(src, "orderID", "orderId"),
+                "order_id": _get_field(src, "order_id", "id"),
+                "filled": _get_field(src, "filled"),
+                "size": _get_field(src, "size"),
+                "price": _get_field(src, "price"),
+                "avg_price": _get_field(src, "avg_price", "avgPrice"),
+                "fill_price": _get_field(src, "fill_price", "filled_price"),
+            }
+
+        if order_result is None:
+            return None
+
+        candidates: Dict[str, Any] = _to_candidates(order_result)
+        nested = _get_field(order_result, "order")
+        if nested is not None:
+            nested_candidates = _to_candidates(nested)
+            # Merge nested payload only for missing top-level fields.
+            for key, value in nested_candidates.items():
+                if candidates[key] is None and value is not None:
+                    candidates[key] = value
+
+        order_id = (
+            candidates["orderID"]
+            or candidates["order_id"]
+        )
+        if not order_id:
+            return None
+
+        filled = _to_float(candidates["filled"])
+        if not filled or filled <= 0:
+            filled = _to_float(candidates["size"]) or 0.0
+        if filled <= 0:
+            return None
+
+        price: Optional[float] = _to_float(candidates["price"])
+        if not price or price <= 0:
+            for key in ("avg_price", "fill_price"):
+                price = _to_float(candidates.get(key))
+                if price and price > 0:
+                    break
+
+        if not price or price <= 0:
+            return None
+
+        return {
+            "order_id": str(order_id),
+            "filled": filled,
+            "price": price,
+        }
+
+    async def _estimate_leg_price(self, token_id: str, side: str, condition_id: Optional[str]) -> float:
+        side_key = side.upper()
+        try:
+            book_price = (
+                self.client.get_best_ask_price(token_id)
+                if side_key == "BUY"
+                else self.client.get_best_bid_price(token_id)
+            )
+            if book_price and book_price > 0:
+                return float(book_price)
+        except Exception:
+            pass
+
+        try:
+            market_price = await self.client.get_real_market_price(token_id, condition_id)
+            if market_price and market_price > 0:
+                return float(market_price)
+        except Exception:
+            pass
+
+        return 0.5
+
     def _parse_expiry(self, market: Optional[dict]) -> Optional[datetime]:
         if not market:
             return None
@@ -220,7 +417,7 @@ class EnhancedStatArbStrategy:
         )
         if not end_raw:
             return None
-        text = end_raw.strip()
+        text = str(end_raw).strip()
         if not text:
             return None
         if text.endswith("Z"):
@@ -229,6 +426,192 @@ class EnhancedStatArbStrategy:
             return datetime.fromisoformat(text)
         except Exception:
             return None
+
+    @staticmethod
+    def _market_condition_id(market: Optional[dict]) -> Optional[str]:
+        if not market:
+            return None
+        cid = market.get("conditionId") or market.get("condition_id") or market.get("id")
+        if cid is None:
+            return None
+        cid_text = str(cid).strip()
+        return cid_text or None
+
+    @staticmethod
+    def _market_volume(market: Optional[dict]) -> float:
+        if not market:
+            return 0.0
+        for key in ("volume", "volume24hr", "volume24h", "liquidity"):
+            value = market.get(key)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+
+    def _expiry_diff_hours(self, market_a: dict, market_b: dict) -> Optional[float]:
+        expiry_a = self._parse_expiry(market_a)
+        expiry_b = self._parse_expiry(market_b)
+        if not expiry_a or not expiry_b:
+            return None
+        if expiry_a.tzinfo is None:
+            expiry_a = expiry_a.replace(tzinfo=timezone.utc)
+        else:
+            expiry_a = expiry_a.astimezone(timezone.utc)
+        if expiry_b.tzinfo is None:
+            expiry_b = expiry_b.replace(tzinfo=timezone.utc)
+        else:
+            expiry_b = expiry_b.astimezone(timezone.utc)
+        return abs((expiry_a - expiry_b).total_seconds()) / 3600.0
+
+    @staticmethod
+    def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @staticmethod
+    def _is_synthetic_source(source: Optional[str]) -> bool:
+        if not source:
+            return False
+        source_upper = str(source).strip().upper()
+        synthetic_markers = {"SYNTHETIC", "SYNTHETIC_FALLBACK", "MISSING", "UNKNOWN", "UNAVAILABLE"}
+        return source_upper.startswith("SYNTHETIC") or source_upper in synthetic_markers
+
+    def _select_proxy_pair(
+        self,
+        markets: List[dict],
+        keywords: List[str],
+    ) -> Optional[Tuple[dict, str, dict, str, float]]:
+        """
+        Select a proxy pair by:
+        1) valid + distinct condition IDs
+        2) volume DESC ordering
+        3) first pair where expiry diff <= configured threshold
+        """
+        unique_candidates: Dict[str, Tuple[dict, float]] = {}
+        for market in markets:
+            text = f"{market.get('question', '')} {market.get('slug', '')}".lower()
+            if not any(kw in text for kw in keywords):
+                continue
+            cid = self._market_condition_id(market)
+            if not cid:
+                continue
+            volume = self._market_volume(market)
+            existing = unique_candidates.get(cid)
+            if not existing or volume > existing[1]:
+                unique_candidates[cid] = (market, volume)
+
+        ranked = sorted(unique_candidates.items(), key=lambda item: item[1][1], reverse=True)
+        if len(ranked) < 2:
+            return None
+
+        valid_pairs: List[Tuple[dict, str, dict, str, float, float]] = []
+        for i in range(len(ranked) - 1):
+            cid_a, (market_a, volume_a) = ranked[i]
+            for j in range(i + 1, len(ranked)):
+                cid_b, (market_b, volume_b) = ranked[j]
+                if cid_a == cid_b:
+                    continue
+                expiry_diff_hours = self._expiry_diff_hours(market_a, market_b)
+                if expiry_diff_hours is None:
+                    continue
+                if expiry_diff_hours <= float(self.proxy_max_expiry_diff_hours):
+                    combined_volume = volume_a + volume_b
+                    if cid_a <= cid_b:
+                        ordered_left = cid_a
+                        ordered_right = cid_b
+                        ordered_market_a = market_a
+                        ordered_market_b = market_b
+                    else:
+                        ordered_left = cid_b
+                        ordered_right = cid_a
+                        ordered_market_a = market_b
+                        ordered_market_b = market_a
+                    valid_pairs.append(
+                        (
+                            ordered_market_a,
+                            ordered_left,
+                            ordered_market_b,
+                            ordered_right,
+                            expiry_diff_hours,
+                            combined_volume,
+                        )
+                    )
+
+        if not valid_pairs:
+            return None
+
+        selected = sorted(
+            valid_pairs,
+            key=lambda item: (
+                -item[5],
+                item[4],
+                item[1],
+                item[3],
+            ),
+        )[0]
+        logger.debug(
+            "🧩 Proxy pair selected: %s/%s expiry_diff=%.2fh combined_volume=%.2f "
+            "reason=volume_desc_then_expiry_then_cid",
+            selected[1],
+            selected[3],
+            selected[4],
+            selected[5],
+        )
+        return (selected[0], selected[1], selected[2], selected[3], selected[4])
+    
+
+    def _select_latest_15m_market(
+        self,
+        markets: List[dict],
+        keyword_1: str,
+        keyword_2: str,
+    ) -> Optional[Tuple[str, dict]]:
+        """
+        Select the latest-expiry market for a 15m keyword pair.
+        """
+        latest: List[Tuple[Optional[datetime], float, str, dict]] = []
+        seen_cids = set()
+        for market in markets:
+            text = f"{market.get('question', '')} {market.get('slug', '')}".lower()
+            if keyword_1 not in text or keyword_2 not in text:
+                continue
+
+            cid = self._market_condition_id(market)
+            if not cid:
+                continue
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+
+            expiry = self._to_utc(self._parse_expiry(market))
+            volume = self._market_volume(market)
+            latest.append((expiry, volume, cid, market))
+
+        if not latest:
+            return None
+
+        selected = sorted(
+            latest,
+            key=lambda item: (
+                0 if item[0] is not None else 1,  # expiry-known markets first
+                -(item[0].timestamp()) if item[0] is not None else 0.0,  # latest expiry
+                -item[1],  # higher volume first
+                item[2],  # stable cid tie-break
+            ),
+        )[0]
+        logger.debug(
+            "🕒 15m market selected: %s expiry=%s volume=%.2f reason=expiry_desc_then_volume_then_cid",
+            selected[2],
+            selected[0],
+            selected[1],
+        )
+        return selected[2], selected[3]
 
     async def _resolve_condition_expiry(self, condition_id: str) -> Optional[datetime]:
         market = await self.client.get_market_cached(condition_id)
@@ -301,10 +684,11 @@ class EnhancedStatArbStrategy:
 
         for condition_a, condition_b, pair_name, category in self.pairs:
             try:
-                # Skip if analyzed recently (cache for 1 hour)
+                # Skip if analyzed recently (dynamic cache by pair horizon)
                 if pair_name in self.last_analysis:
                     time_since = datetime.now() - self.last_analysis[pair_name]
-                    if time_since < timedelta(hours=1):
+                    cache_ttl = self._analysis_interval_for_pair(pair_name, category)
+                    if time_since < cache_ttl:
                         continue
 
                 # Fetch historical data
@@ -324,6 +708,8 @@ class EnhancedStatArbStrategy:
 
                 # Compute pair metrics
                 metrics = self.compute_pair_metrics(df, pair_name)
+                if not metrics:
+                    continue
 
                 # Cache results
                 self.pair_metrics_cache[pair_name] = metrics
@@ -344,7 +730,7 @@ class EnhancedStatArbStrategy:
             except Exception as e:
                 logger.error(f"Error analyzing {pair_name}: {e}")
 
-    def compute_pair_metrics(self, df: pd.DataFrame, pair_name: str) -> PairMetrics:
+    def compute_pair_metrics(self, df: pd.DataFrame, pair_name: str) -> Optional[PairMetrics]:
         """
         Compute comprehensive statistical metrics for a pair.
 
@@ -522,31 +908,69 @@ class EnhancedStatArbStrategy:
             if not pair_info:
                 continue
 
-            token_a, token_b, _, _ = pair_info
+            token_a, token_b, _, category = pair_info
+            from src.strategies.stat_arb_config import get_thresholds
+            category_thresholds = get_thresholds(category or "crypto")
 
             # Skip if already in position
             if pair_name in self.active_positions:
                 continue
 
             # 🧠 Dynamic Threshold Adjustment based on SignalBus
-            current_threshold = self.entry_z_threshold
+            current_threshold = float(category_thresholds.get("entry_z_threshold", self.entry_z_threshold))
 
             # Apply data-quality penalty when synthetic history is in play
             history_sources = []
             for cid in (token_a, token_b):
                 source = self._get_history_source(cid)
                 if source:
-                    history_sources.append(source)
+                    history_sources.append((cid, str(source).upper()))
 
-            if history_sources and any(src == "SYNTHETIC" for src in history_sources):
+            synthetic_sources = [
+                (cid, src)
+                for cid, src in history_sources
+                if self._is_synthetic_source(src)
+            ]
+            if synthetic_sources:
+                source_text = ", ".join(f"{cid[:10]}:{src}" for cid, src in synthetic_sources)
+                if self.block_synthetic_history:
+                    logger.warning(
+                        "⛔ %s blocked entry: synthetic history detected [%s] (policy=STATARB_BLOCK_SYNTHETIC_HISTORY)",
+                        pair_name,
+                        source_text,
+                    )
+                    continue
                 current_threshold *= 1.5
                 logger.info(
-                    "⚠️ %s: Synthetic history detected (%s) → threshold raised to %.2f",
+                    "⚠️ %s: Synthetic history detected [%s] → threshold raised to %.2f (block disabled)",
                     pair_name,
-                    ", ".join(history_sources),
+                    source_text,
                     current_threshold,
                 )
-            
+
+            # Skip when expected mean-reversion horizon is longer than time-to-expiry.
+            expiry_a = await self._resolve_condition_expiry(token_a)
+            expiry_b = await self._resolve_condition_expiry(token_b)
+            now_dt = datetime.now(timezone.utc)
+            remaining_days = []
+            for expiry in (expiry_a, expiry_b):
+                if expiry:
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                    days_left = max(0.0, (expiry - now_dt).total_seconds() / 86400.0)
+                    if days_left > 0:
+                        remaining_days.append(days_left)
+            if remaining_days:
+                min_days_left = min(remaining_days)
+                if metrics.half_life > min_days_left:
+                    logger.info(
+                        "⏭️ %s skipped: half-life %.2fd exceeds shortest expiry window %.2fd",
+                        pair_name,
+                        metrics.half_life,
+                        min_days_left,
+                    )
+                    continue
+
             if self.signal_bus:
                 # Get tokens from pair info
                 # Get signals from Hive Mind
@@ -606,7 +1030,7 @@ class EnhancedStatArbStrategy:
         if not pair_info:
             return None
 
-        condition_a, condition_b, _, _ = pair_info
+        condition_a, condition_b, _, category = pair_info
 
         # Determine action
         if metrics.current_z_score > 0:
@@ -641,12 +1065,17 @@ class EnhancedStatArbStrategy:
             confidence=confidence,
             position_size=position_size,
             expected_half_life=metrics.half_life,
-            entry_reason=entry_reason
+            entry_reason=entry_reason,
+            category=(category or "crypto"),
         )
 
     async def execute_entry(self, signal: TradingSignal):
         """Execute entry orders for stat arb position"""
-        
+        if self.risk_manager and hasattr(self.risk_manager, "can_trade_strategy"):
+            if not self.risk_manager.can_trade_strategy("statarb"):
+                logger.warning("🧊 StatArb entry blocked by strategy cooldown")
+                return
+
         await self.decision_logger.log_decision(
             action=signal.action,
             token=signal.pair_name,
@@ -675,6 +1104,8 @@ class EnhancedStatArbStrategy:
             market_group = self._resolve_pair_group(signal.pair_name)
             side_a, side_b = self._entry_sides(signal.action)
             base_size = float(signal.position_size)
+            entry_price_a = await self._estimate_leg_price(tid_a, side_a, signal.token_a)
+            entry_price_b = await self._estimate_leg_price(tid_b, side_b, signal.token_b)
 
             spread_multiplier, regime_a, regime_b = await self._determine_spread_policy(tid_a, tid_b)
             if spread_multiplier <= 0 or base_size <= 0:
@@ -754,35 +1185,47 @@ class EnhancedStatArbStrategy:
             # Budget check after risk filters
             if self.budget_manager:
                 total_required = position_size_dec * 2  # Both legs
-                allocation_id = await self.budget_manager.request_allocation(
+                allocation_decision = await self.budget_manager.request_allocation(
                     strategy="statarb",
                     amount=total_required,
                     priority="normal"
                 )
 
-                if not allocation_id:
+                if not allocation_decision:
                     logger.warning(f"⚠️ Budget allocation denied for {signal.pair_name}")
                     return
 
                 allocation_info = {
-                    'allocation_id': allocation_id,
+                    'allocation_id': allocation_decision.allocation_id,
                     'allocated_amount': total_required
                 }
 
             if not dry_run:
-                if signal.action == "SHORT_A_LONG_B":
-                    logger.info(f"   🚀 LIVE ORDER: SELL {tid_a[:10]}... | BUY {tid_b[:10]}...")
-                    await self.client.place_market_order(tid_a, "SELL", trade_size)
-                    await self.client.place_market_order(tid_b, "BUY", trade_size)
-                else:
-                    logger.info(f"   🚀 LIVE ORDER: BUY {tid_a[:10]}... | SELL {tid_b[:10]}...")
-                    await self.client.place_market_order(tid_a, "BUY", trade_size)
-                    await self.client.place_market_order(tid_b, "SELL", trade_size)
+                logger.info(f"   🚀 LIVE ORDER: {side_a} {tid_a[:10]}... | {side_b} {tid_b[:10]}...")
+                order_a = await self.client.place_market_order(tid_a, side_a, trade_size)
+                order_b = await self.client.place_market_order(tid_b, side_b, trade_size)
+                parsed_a = self._parse_order_response(order_a)
+                parsed_b = self._parse_order_response(order_b)
+                if not parsed_a or not parsed_b:
+                    logger.warning(
+                        "⚠️ Entry aborted: live order response missing fill/price. Raw: %s, %s",
+                        order_a,
+                        order_b,
+                    )
+                    allocated_amount = Decimal("0")
+                    if allocation_info:
+                        allocated_amount = Decimal(str(allocation_info.get("allocated_amount", 0)))
+                    await self._release_allocation(allocation_info, allocated_amount)
+                    return
+
+                entry_price_a = parsed_a["price"]
+                entry_price_b = parsed_b["price"]
                 
                 # Report to UI history
                 swarm = getattr(self.client, 'swarm_system', None)
                 if swarm:
-                    swarm.add_trade_record(signal.action[:5], signal.pair_name, 0.5, trade_size)
+                    avg_entry = (entry_price_a + entry_price_b) / 2.0
+                    swarm.add_trade_record(signal.action[:5], signal.pair_name, avg_entry, trade_size)
             else:
                 logger.info(f"   🧪 [DRY RUN] Entry for {signal.pair_name}")
                 logger.info(f"      Resolved Leg A Token: {tid_a[:15]}...")
@@ -791,7 +1234,8 @@ class EnhancedStatArbStrategy:
                 # Report to UI history even in dry run
                 swarm = getattr(self.client, 'swarm_system', None)
                 if swarm:
-                    swarm.add_trade_record(signal.action, signal.pair_name, 0.5, trade_size)
+                    avg_entry = (entry_price_a + entry_price_b) / 2.0
+                    swarm.add_trade_record(signal.action, signal.pair_name, avg_entry, trade_size)
 
             # Store in active positions
             trade_ids = []
@@ -812,27 +1256,29 @@ class EnhancedStatArbStrategy:
                     "expected_window": f"{signal.expected_half_life * 2:.1f} days"
                 }
 
-                entry_tid_a = self.pnl_tracker.record_entry(
+                entry_tid_a = self._safe_track_entry(
+                    self.pnl_tracker,
                     strategy="statarb",
                     token_id=tid_a,
                     side="SELL" if "SHORT_A" in signal.action else "BUY",
-                    price=0.5,
-                    size=trade_size,
+                    price=entry_price_a,
+                    trade_size=trade_size,
                     metadata={
                         "group": (signal.category or "crypto").upper(),
                         "thesis": thesis
-                    }
+                    },
                 )
-                entry_tid_b = self.pnl_tracker.record_entry(
+                entry_tid_b = self._safe_track_entry(
+                    self.pnl_tracker,
                     strategy="statarb",
                     token_id=tid_b,
                     side="BUY" if "LONG_B" in signal.action else "SELL",
-                    price=0.5,
-                    size=trade_size,
+                    price=entry_price_b,
+                    trade_size=trade_size,
                     metadata={
                         "group": (signal.category or "crypto").upper(),
                         "thesis": thesis
-                    }
+                    },
                 )
                 trade_ids = [entry_tid_a, entry_tid_b]
 
@@ -850,12 +1296,11 @@ class EnhancedStatArbStrategy:
             }
 
             if self.delta_tracker:
-                entry_price = 0.5
                 await self.delta_tracker.record_trade(
                     token_id=tid_a,
                     side=side_a,
                     size=trade_size,
-                    price=entry_price,
+                    price=entry_price_a,
                     market_group=market_group,
                     expires_at=expiry_a,
                     condition_id=signal.token_a,
@@ -864,7 +1309,7 @@ class EnhancedStatArbStrategy:
                     token_id=tid_b,
                     side=side_b,
                     size=trade_size,
-                    price=entry_price,
+                    price=entry_price_b,
                     market_group=market_group,
                     expires_at=expiry_b,
                     condition_id=signal.token_b,
@@ -874,7 +1319,10 @@ class EnhancedStatArbStrategy:
 
         except Exception as e:
             logger.error(f"❌ Failed to enter position: {e}")
-            await self._release_allocation(allocation_info, Decimal("0"))
+            allocated_amount = Decimal("0")
+            if allocation_info:
+                allocated_amount = Decimal(str(allocation_info.get("allocated_amount", 0)))
+            await self._release_allocation(allocation_info, allocated_amount)
 
     async def manage_positions(self):
         """Monitor and exit active positions"""
@@ -894,18 +1342,22 @@ class EnhancedStatArbStrategy:
             signal = position_data['signal']
             entry_z = position_data['entry_z_score']
             current_z = metrics.current_z_score
+            from src.strategies.stat_arb_config import get_thresholds
+            category_thresholds = get_thresholds(signal.category or "crypto")
+            exit_threshold = float(category_thresholds.get("exit_z_threshold", self.exit_z_threshold))
+            stop_loss_threshold = float(category_thresholds.get("stop_loss_z", self.stop_loss_z))
 
             # Exit conditions
             should_exit = False
             exit_reason = ""
 
             # 1. Mean reversion achieved (Z-score near zero)
-            if abs(current_z) < self.exit_z_threshold:
+            if abs(current_z) < exit_threshold:
                 should_exit = True
                 exit_reason = f"Mean reversion (Z: {entry_z:.2f} → {current_z:.2f})"
 
             # 2. Stop loss (divergence worsened)
-            elif abs(current_z) > self.stop_loss_z:
+            elif abs(current_z) > stop_loss_threshold:
                 should_exit = True
                 exit_reason = f"Stop loss triggered (Z: {current_z:.2f})"
 
@@ -953,28 +1405,36 @@ class EnhancedStatArbStrategy:
             market_group = position_data.get('market_group', self._resolve_pair_group(pair_name))
             exit_side_a, exit_side_b = self._exit_sides(signal.action)
             trade_size = executed_size
+            exit_price_a = await self._estimate_leg_price(tid_a, exit_side_a, signal.token_a)
+            exit_price_b = await self._estimate_leg_price(tid_b, exit_side_b, signal.token_b)
 
             if not dry_run:
-                if signal.action == "SHORT_A_LONG_B":
-                    # Close by: BUY A, SELL B
-                    logger.info(f"   🚀 LIVE CLOSE: BUY {tid_a[:10]}... | SELL {tid_b[:10]}...")
-                    await self.client.place_market_order(tid_a, "BUY", trade_size)
-                    await self.client.place_market_order(tid_b, "SELL", trade_size)
-                else:
-                    # Close by: SELL A, BUY B
-                    logger.info(f"   🚀 LIVE CLOSE: SELL {tid_a[:10]}... | BUY {tid_b[:10]}...")
-                    await self.client.place_market_order(tid_a, "SELL", trade_size)
-                    await self.client.place_market_order(tid_b, "BUY", trade_size)
+                logger.info(f"   🚀 LIVE CLOSE: {exit_side_a} {tid_a[:10]}... | {exit_side_b} {tid_b[:10]}...")
+                order_a = await self.client.place_market_order(tid_a, exit_side_a, trade_size)
+                order_b = await self.client.place_market_order(tid_b, exit_side_b, trade_size)
+                parsed_a = self._parse_order_response(order_a)
+                parsed_b = self._parse_order_response(order_b)
+                if not parsed_a or not parsed_b:
+                    logger.warning(
+                        "⚠️ Close aborted: live close response missing fill/price. Raw: %s, %s",
+                        order_a,
+                        order_b,
+                    )
+                    return
+
+                exit_price_a = parsed_a["price"]
+                exit_price_b = parsed_b["price"]
             else:
                 logger.info(f"   🧪 [DRY RUN] Closing position for {pair_name}")
 
             # Record Exits
             if self.pnl_tracker and 'trade_ids' in position_data:
-                for tid in position_data['trade_ids']:
-                    # Simulating a small profit (0.52 exit vs 0.50 entry) for verification
+                exit_prices = [exit_price_a, exit_price_b]
+                default_exit = sum(exit_prices) / len(exit_prices)
+                for idx, tid in enumerate(position_data['trade_ids']):
                     self.pnl_tracker.record_exit(
                         trade_id=tid, 
-                        exit_price=0.52, 
+                        exit_price=exit_prices[idx] if idx < len(exit_prices) else default_exit,
                         reason=exit_reason
                     )
 
@@ -983,12 +1443,11 @@ class EnhancedStatArbStrategy:
                 await self._release_allocation(position_data['allocation_info'], Decimal("0"))
 
             if self.delta_tracker:
-                exit_price = 0.52 if self.pnl_tracker else 0.5
                 await self.delta_tracker.record_trade(
                     token_id=tid_a,
                     side=exit_side_a,
                     size=trade_size,
-                    price=exit_price,
+                    price=exit_price_a,
                     market_group=market_group,
                     condition_id=signal.token_a,
                 )
@@ -996,7 +1455,7 @@ class EnhancedStatArbStrategy:
                     token_id=tid_b,
                     side=exit_side_b,
                     size=trade_size,
-                    price=exit_price,
+                    price=exit_price_b,
                     market_group=market_group,
                     condition_id=signal.token_b,
                 )
@@ -1050,29 +1509,55 @@ class EnhancedStatArbStrategy:
         except Exception as e:
             logger.error(f"Error fetching historical data for {condition_id}: {e}")
             # Fallback to synthetic if API fails
-            return await self._price_api._generate_synthetic_history(condition_id, days)
+            synthetic = self._price_api._generate_synthetic_history(condition_id, days)
+            self._record_history_source(condition_id, "SYNTHETIC_FALLBACK", len(synthetic))
+            return synthetic
+
+    def _record_history_source(self, condition_id: str, source: str, point_count: int):
+        api = getattr(self, "_price_api", None)
+        if not api or not hasattr(api, "_history_source_cache"):
+            return
+        try:
+            api._history_source_cache[condition_id] = {
+                "source": source,
+                "points": point_count,
+                "timestamp": datetime.now().isoformat(),
+            }
+        except Exception:
+            pass
 
     def _get_history_source(self, condition_id: str) -> Optional[str]:
         """
         Helper to read the last known history source for a condition.
-        Returns None if the cache is unavailable.
+        Returns "MISSING" if no source is known.
         """
         api = getattr(self, "_price_api", None)
-        if not api or not hasattr(api, "get_history_source"):
-            return None
+        if not api:
+            return "MISSING"
         try:
-            return api.get_history_source(condition_id)
+            if hasattr(api, "get_history_source"):
+                source = api.get_history_source(condition_id)
+                if source is not None:
+                    return str(source)
+            if hasattr(api, "_history_source_cache"):
+                meta = api._history_source_cache.get(condition_id)
+                if meta:
+                    return meta.get("source")
+                return "MISSING"
         except Exception as exc:
             logger.debug(f"History source lookup failed for {condition_id[:8]}: {exc}")
-            return None
+        return "MISSING"
 
-    async def shutdown(self):
-        """Gracefully close internal clients and stop background tasks"""
-        logger.info("🎬 Shutting down EnhancedStatArbStrategy...")
+    async def _shutdown_resources(self):
+        """Stop loops/tasks and close owned clients exactly once."""
+        logger.info("🎬 Shutting down EnhancedStatArbStrategy resources...")
         self.is_running = False
         
         if self.discover_task:
             self.discover_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.discover_task
+            self.discover_task = None
 
         api = getattr(self, "_price_api", None)
         if api:
@@ -1085,107 +1570,125 @@ class EnhancedStatArbStrategy:
         try:
             if hasattr(self, 'gamma') and self.gamma:
                 await self.gamma.close()
-            logger.info("✅ EnhancedStatArbStrategy resources closed")
         except Exception as e:
             logger.error(f"Error during EnhancedStatArbStrategy shutdown: {e}")
+        logger.info("✅ EnhancedStatArbStrategy resources closed")
 
     async def auto_discover_pairs_loop(self):
         """1시간마다 전략적으로 최적화된 마켓 페어를 탐색합니다."""
         from src.core.gamma_client import GammaClient
         gamma = GammaClient()
-        
-        while True:
-            try:
-                logger.info("🔍 StatArb: Running Advanced Market Discovery...")
-                # 더 많은 후보군 확보 (200개)
-                limit = gamma.config.STRATEGY_MARKET_CAP
-                markets = await gamma.get_active_markets(limit=limit, volume_min=1000, max_hours_to_close=48)
+
+        try:
+            while self.is_running:
+                try:
+                    logger.info("🔍 StatArb: Running Advanced Market Discovery...")
+                    # 더 많은 후보군 확보 (200개)
+                    limit = gamma.config.STRATEGY_MARKET_CAP
+                    markets = await gamma.get_active_markets(limit=limit, volume_min=1000, max_hours_to_close=48)
                 
-                # ======= NEW: 15m 크립토 마켓 동적 탐색 =======
-                # 15m 마켓은 매 15분마다 새로운 Condition ID로 생성됨
-                crypto_15m_keywords = [
-                    ("btc", "15m", "BTC_15M"),
-                    ("bitcoin", "15m", "BTC_15M"),
-                    ("eth", "15m", "ETH_15M"),
-                    ("ethereum", "15m", "ETH_15M"),
-                    ("sol", "15m", "SOL_15M"),
-                    ("solana", "15m", "SOL_15M"),
-                ]
-                
-                found_15m = {}
-                for m in markets:
-                    q = (m.get('question') or '').lower()
-                    slug = (m.get('slug') or '').lower()
-                    text = f"{q} {slug}"
+                    # ======= NEW: 15m 크립토 마켓 동적 탐색 =======
+                    # 15m 마켓은 매 15분마다 새로운 Condition ID로 생성됨
+                    crypto_15m_keywords = [
+                        ("btc", "15m", "BTC_15M"),
+                        ("bitcoin", "15m", "BTC_15M"),
+                        ("eth", "15m", "ETH_15M"),
+                        ("ethereum", "15m", "ETH_15M"),
+                        ("sol", "15m", "SOL_15M"),
+                        ("solana", "15m", "SOL_15M"),
+                    ]
                     
+                    found_15m = {}
                     for (kw1, kw2, group) in crypto_15m_keywords:
-                        if kw1 in text and kw2 in text:
-                            cid = m.get('conditionId') or m.get('condition_id')
-                            if cid and group not in found_15m:
-                                found_15m[group] = cid
-                                logger.info(f"🎯 Found 15m market: {group} -> {cid[:20]}...")
-                
-                # Create pairs from found 15m markets
-                if "BTC_15M" in found_15m and "ETH_15M" in found_15m:
-                    pair_name = f"BTC_ETH_15m_Live"
-                    if not any(p[2] == pair_name for p in self.pairs):
+                        selected = self._select_latest_15m_market(markets, kw1, kw2)
+                        if not selected:
+                            continue
+                        cid, market = selected
+                        found_15m[group] = cid
+                        logger.info(
+                            "🎯 Found 15m market: %s -> %s...",
+                            group,
+                            cid[:20],
+                        )
+                    
+                    # Create pairs from found 15m markets
+                    if "BTC_15M" in found_15m and "ETH_15M" in found_15m:
+                        pair_name = f"BTC_ETH_15m_Live"
                         self.add_pair(found_15m["BTC_15M"], found_15m["ETH_15M"], pair_name, "crypto_15m")
-                        
-                if "SOL_15M" in found_15m and "ETH_15M" in found_15m:
-                    pair_name = f"SOL_ETH_15m_Live"
-                    if not any(p[2] == pair_name for p in self.pairs):
+                            
+                    if "SOL_15M" in found_15m and "ETH_15M" in found_15m:
+                        pair_name = f"SOL_ETH_15m_Live"
                         self.add_pair(found_15m["SOL_15M"], found_15m["ETH_15M"], pair_name, "crypto_15m")
-                # ======= END 15m Discovery =======
-                
-                # 1. 자산-프록시(Proxy Peg) 탐색 로직 확장
-                proxies = {
-                    "bitcoin": ["mstr", "bitcoin", "btc", "etf"],
-                    "ethereum": ["eth", "ethereum", "staking"],
-                    "solana": ["sol", "solana", "phantom"],
-                    "xrp": ["xrp", "ripple", "sec"],
-                    "doge": ["doge", "dogecoin", "musk"],
-                    "trump": ["gop", "republican", "fed chair", "cabinet"],
-                    "elon": ["doge", "tesla", "x.com", "ai"]
-                }
-                
-                added_count = 0
-                for base, keywords in proxies.items():
-                    group = [m for m in markets if any(kw in m.get('question', '').lower() for kw in keywords)]
-                    if len(group) >= 2:
-                        # 🚀 안전하게 필드 존재 여부 확인 후 페어 추가
-                        m1, m2 = group[0], group[1]
-                        cid1 = m1.get('conditionId') or m1.get('condition_id') or m1.get('id')
-                        cid2 = m2.get('conditionId') or m2.get('condition_id') or m2.get('id')
-                        
-                        if cid1 and cid2:
-                            pair_name = f"PEG_{base.upper()}_{m1.get('id', 'x')[:4]}"
-                            if not any(p[2] == pair_name for p in self.pairs):
-                                self.add_pair(cid1, cid2, pair_name, "proxy_peg")
-                                added_count += 1
+                    # ======= END 15m Discovery =======
+                    
+                    # 1. 자산-프록시(Proxy Peg) 탐색 로직 확장
+                    proxies = {
+                        "bitcoin": ["mstr", "bitcoin", "btc", "etf"],
+                        "ethereum": ["eth", "ethereum", "staking"],
+                        "solana": ["sol", "solana", "phantom"],
+                        "xrp": ["xrp", "ripple", "sec"],
+                        "doge": ["doge", "dogecoin", "musk"],
+                        "trump": ["gop", "republican", "fed chair", "cabinet"],
+                        "elon": ["doge", "tesla", "x.com", "ai"]
+                    }
+                    
+                    added_count = 0
+                    for base, keywords in proxies.items():
+                        selected = self._select_proxy_pair(markets, keywords)
+                        if not selected:
+                            logger.info(
+                                "⏭️ Proxy skip %s: no valid distinct-CID pair within %.1fh expiry window",
+                                base.upper(),
+                                float(self.proxy_max_expiry_diff_hours),
+                            )
+                            continue
 
-                # 2. 초단기 만기 마켓(Near-Expiry) 탐색
-                # 만기가 24시간 이내인 시장은 변동성이 크므로 별도 관리 (우선순위 부여)
-                now = datetime.now()
-                for m in markets:
-                    ends_at_str = m.get('ends_at')
-                    if ends_at_str:
-                        try:
-                            # ends_at 형식에 따라 파싱 (예: "2026-01-07T12:00:00Z")
-                            ends_at = datetime.fromisoformat(ends_at_str.replace('Z', '+00:00'))
-                            if now < ends_at < now + timedelta(hours=24):
-                                # 이런 시장은 NewsScalper가 감시하도록 시그널 버스에 등록하거나 
-                                # StatArb에서 더 민감하게(Z-Score 1.5) 대응하도록 설계 가능
-                                pass 
-                        except: pass
+                        m1, cid1, m2, cid2, expiry_diff_hours = selected
+                        pair_name = f"PEG_{base.upper()}_LIVE"
+                        changed = self.add_pair(cid1, cid2, pair_name, "proxy_peg")
+                        if changed:
+                            added_count += 1
+                            logger.info(
+                                "🎯 Proxy pair selected %s (%s... vs %s..., vol=%.0f/%.0f, expiry_diff=%.1fh)",
+                                pair_name,
+                                cid1[:12],
+                                cid2[:12],
+                                self._market_volume(m1),
+                                self._market_volume(m2),
+                                expiry_diff_hours,
+                            )
 
-                if added_count > 0:
-                    logger.info(f"🚀 StatArb: Added {added_count} strategic Proxy-Peg pairs")
+                    # 2. 초단기 만기 마켓(Near-Expiry) 탐색
+                    # 만기가 24시간 이내인 시장은 변동성이 크므로 별도 관리 (우선순위 부여)
+                    now = datetime.now()
+                    for m in markets:
+                        ends_at_str = m.get('ends_at')
+                        if ends_at_str:
+                            try:
+                                # ends_at 형식에 따라 파싱 (예: "2026-01-07T12:00:00Z")
+                                ends_at = datetime.fromisoformat(ends_at_str.replace('Z', '+00:00'))
+                                if now < ends_at < now + timedelta(hours=24):
+                                    # 이런 시장은 NewsScalper가 감시하도록 시그널 버스에 등록하거나 
+                                    # StatArb에서 더 민감하게(Z-Score 1.5) 대응하도록 설계 가능
+                                    pass 
+                            except Exception:
+                                pass
+
+                    if added_count > 0:
+                        logger.info(f"🚀 StatArb: Added {added_count} strategic Proxy-Peg pairs")
+                except Exception as e:
+                    logger.error(f"Error in strategic discovery: {e}")
                 
-            except Exception as e:
-                logger.error(f"Error in strategic discovery: {e}")
-            
-            # Run every 5 minutes for 15m markets (not 1 hour)
-            await asyncio.sleep(300)
+                # Run every 5 minutes for 15m markets (not 1 hour)
+                await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            logger.info("🛑 StatArb pair discovery loop cancelled")
+            raise
+        finally:
+            try:
+                await gamma.close()
+            except Exception as exc:
+                logger.debug(f"StatArb discovery GammaClient close error: {exc}")
 
 
     def align_price_series(self, data_a: List[Dict], data_b: List[Dict]) -> pd.DataFrame:
@@ -1217,20 +1720,5 @@ class EnhancedStatArbStrategy:
     async def shutdown(self):
         """Shut down resources used by StatArb"""
         logger.info("🎬 StatArb: Shutting down...")
-        
-        # 1. Close GammaClient
-        if hasattr(self, 'gamma') and self.gamma:
-            try:
-                await self.gamma.close()
-            except Exception as e:
-                logger.error(f"Error closing StatArb GammaClient: {e}")
-                
-        # 2. Close PriceHistoryAPI
-        if hasattr(self, '_price_api') and self._price_api:
-            try:
-                if hasattr(self._price_api, 'close'):
-                    await self._price_api.close()
-            except Exception as e:
-                logger.error(f"Error closing StatArb PriceHistoryAPI: {e}")
-                
+        await self._shutdown_resources()
         logger.info("✅ StatArb: Shutdown complete")

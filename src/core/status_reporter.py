@@ -10,11 +10,12 @@ class StatusReporter:
     Producer: Periodically writes bot state to a JSON file.
     Aggregates data from different threads safely.
     """
-    def __init__(self, filepath="dashboard_state.json"):
+    def __init__(self, filepath="data/dashboard_state.json"):
         self.filepath = filepath
         self.state = {
             "last_updated": 0,
             "balance_usdc": 0.0,
+            "equity_usdc": 0.0,
             "total_pnl": 0.0,
             "pnl_history": [], # Track history for charting
             "active_positions": [],
@@ -30,15 +31,25 @@ class StatusReporter:
         if dir_path:
             os.makedirs(dir_path, exist_ok=True)
 
-    def update_metrics(self, balance: float = None, pnl: float = None):
+    def update_metrics(
+        self,
+        balance: float = None,
+        pnl: float = None,
+        equity: float = None,
+        daily_pnl: float = None,
+    ):
         with self.lock:
             if balance is not None:
                 self.state["balance_usdc"] = balance
-            if pnl is not None:
-                self.state["total_pnl"] = pnl
+            if equity is not None:
+                self.state["equity_usdc"] = equity
+
+            effective_pnl = pnl if pnl is not None else daily_pnl
+            if effective_pnl is not None:
+                self.state["total_pnl"] = effective_pnl
                 # Append to history
                 hist = self.state.get("pnl_history", [])
-                hist.append(pnl)
+                hist.append(effective_pnl)
                 if len(hist) > 60: # Keep last 60 updates (approx 2 mins @ 2s interval)
                    hist = hist[-60:]
                 self.state["pnl_history"] = hist

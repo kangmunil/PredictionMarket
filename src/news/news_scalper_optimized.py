@@ -72,7 +72,8 @@ class OptimizedNewsScalper:
         delta_tracker = None,
         market_specialist = None, # Added for feedback loop
         redis_client = None,
-        risk_manager = None
+        risk_manager = None,
+        enable_realtime_stream: bool = True
     ):
         self.config = Config()
         self.news_api_key = news_api_key
@@ -98,7 +99,13 @@ class OptimizedNewsScalper:
                 logger.warning(f"⚠️ Could not enable balance allocator: {exc}")
         
         # Real-time Stream Client
-        self.stream_client = TreeNewsStreamClient(api_key=tree_news_api_key)
+        self._enable_realtime_stream = bool(
+            enable_realtime_stream and bool(tree_news_api_key)
+        )
+        self.stream_client = (
+            TreeNewsStreamClient(api_key=tree_news_api_key)
+            if self._enable_realtime_stream else None
+        )
         self.stream_task = None
 
         # Analysis Engine
@@ -163,7 +170,7 @@ class OptimizedNewsScalper:
         self.processed_redis_key = "news:processed_ids"
         default_hold = "4.0" # Increased from 1.5h to 4.0h to allow news to play out
         self.signal_cooldown = timedelta(
-            minutes=float(os.getenv("NEWS_SIGNAL_COOLDOWN_MINUTES", "15"))
+            minutes=float(os.getenv("NEWS_SIGNAL_COOLDOWN_MINUTES", "60"))
         )
         self.max_hold_hours = float(os.getenv("NEWS_MAX_HOLD_HOURS", default_hold))
         self.max_market_duration_days = float(os.getenv("NEWS_MAX_MARKET_DURATION_DAYS", "7.0"))
@@ -180,12 +187,12 @@ class OptimizedNewsScalper:
             self.bridge = None
 
         # Trading config (OPTIMIZED FOR 50% PROBABILITY)
-        self.min_confidence = 0.45       # 45% 확률이면 진입 (Relaxed from 50%)
-        self.high_impact_threshold = 0.70 # 70% 이상이면 고영향 뉴스로 판단
+        self.min_confidence = 0.60       # 최소 진입 신뢰도 상향
+        self.high_impact_threshold = 0.75 # 고영향 뉴스 기준 강화
         self.min_market_volume = 0.3     # 거래량 문턱 완화 (1.0 -> 0.3) - 더 많은 시장 매칭
         self.position_size = 6.0        # 기본 진입 금액 $6 (Polymarket 최소 주문 금액 $5 이상)
         self.max_positions = 5
-        self.take_profit_pct = float(os.getenv("NEWS_TAKE_PROFIT_PCT", "0.05"))
+        self.take_profit_pct = float(os.getenv("NEWS_TAKE_PROFIT_PCT", "0.06"))
         self.stop_loss_pct = float(os.getenv("NEWS_STOP_LOSS_PCT", "0.03"))
         self.trade_fee_rate = float(os.getenv("POLYMARKET_FEE_RATE", "0.001"))
         self.scale_in_multiplier = float(os.getenv("NEWS_SCALE_IN_MULTIPLIER", "0.5"))
@@ -473,7 +480,9 @@ class OptimizedNewsScalper:
         logger.info(f"Mode: {'DRY RUN' if self.dry_run else 'LIVE TRADING'}")
         logger.info(f"Keywords: {keywords}")
         logger.info(f"Check Interval: {check_interval}s")
-        logger.info("📡 Real-time WebSocket: ENABLED")
+        logger.info(
+            f"📡 Real-time WebSocket: {'ENABLED' if self._enable_realtime_stream else 'DISABLED'}"
+        )
         logger.info("=" * 80)
 
         # Warmup first
@@ -485,8 +494,11 @@ class OptimizedNewsScalper:
         if max_runtime:
             end_time = self.start_time + timedelta(seconds=max_runtime)
 
-        # START WebSocket Stream Task in Background
-        self.stream_task = asyncio.create_task(self._run_news_stream(keywords))
+        # START WebSocket Stream Task in Background (if enabled)
+        if self._enable_realtime_stream and self.stream_client:
+            self.stream_task = asyncio.create_task(self._run_news_stream(keywords))
+        else:
+            logger.info("🧵 Real-time news stream skipped (WebSocket disabled)")
 
         try:
             while True:
@@ -965,6 +977,11 @@ class OptimizedNewsScalper:
                 logger.info(f"   ⏭️  Skipping: Label '{raw_label}' is not actionable (HOLD)")
                 return
 
+            if self.risk_manager and hasattr(self.risk_manager, "can_trade_strategy"):
+                if not self.risk_manager.can_trade_strategy("news_scalper"):
+                    logger.warning("🧊 NewsScalper entry blocked by strategy cooldown")
+                    return
+
             # 🛑 BLACKLIST CHECK
             # Explicitly block trading on ignored markets (e.g. unrealistic targets)
             ignored_markets = getattr(self.config, "IGNORED_MARKETS", [])
@@ -1144,14 +1161,15 @@ class OptimizedNewsScalper:
 
             # 💰 BUDGET MANAGER CHECK (Strict Tier 2 Enforcement)
             if self.budget_manager:
-                allocation_id = await self.budget_manager.request_allocation(
+                allocation_decision = await self.budget_manager.request_allocation(
                     strategy="news_scalper",
                     amount=Decimal(str(position_size)),
                     priority="normal"
                 )
-                if not allocation_id:
+                if not allocation_decision:
                     logger.warning(f"   🛑 Budget Allocation Denied for ${position_size:.2f} (Tier 2 Limit Exceeded)")
                     return
+                allocation_id = allocation_decision.allocation_id
                 allocation_amount = Decimal(str(position_size))
 
             # 🛡️ MAX EXPOSURE CHECK (Moved here to ensure position_size is valid)
@@ -1359,14 +1377,15 @@ class OptimizedNewsScalper:
             # 💰 BUDGET ALLOCATION
             if self.budget_manager:
                 allocation_amount = Decimal(str(position_size))
-                allocation_id = await self.budget_manager.request_allocation(
+                allocation_decision = await self.budget_manager.request_allocation(
                     strategy="arbhunter",
                     amount=allocation_amount,
                     priority="high" if is_high_impact else "normal"
                 )
-                if not allocation_id:
+                if not allocation_decision:
                     logger.warning(f"   ⚠️  Budget allocation denied. Skipping trade.")
                     return
+                allocation_id = allocation_decision.allocation_id
                 logger.debug(f"   💰 Allocation approved: {allocation_id}")
 
             # 🧠 Log Decision using centralized logger
@@ -1442,7 +1461,8 @@ class OptimizedNewsScalper:
                             token_id=token_id,
                             side=side,
                             price=entry_price,
-                            size=position_size,
+                            notional_usd=position_size,
+                            shares=(position_size / entry_price) if entry_price > 0 else 0.0,
                             metadata={
                                 "group": (getattr(self, 'market_group', 'DEFAULT') or 'DEFAULT').upper(),
                                 "news_title": article.get("title", "")[:50],
@@ -1565,7 +1585,8 @@ class OptimizedNewsScalper:
                             token_id=token_id,
                             side=side,
                             price=entry_price,
-                            size=position_size,
+                            notional_usd=position_size,
+                            shares=shares_filled,
                             metadata={
                                 "group": (market_group or "DEFAULT").upper(),
                                 "news_title": article.get("title", "")[:50],
@@ -1853,7 +1874,8 @@ class OptimizedNewsScalper:
                     token_id=token_id,
                     side=position["side"],
                     price=entry_price,
-                    size=addition_size,
+                    notional_usd=addition_size,
+                    shares=(addition_size / entry_price) if entry_price > 0 else 0.0,
                     metadata={
                         "group": (position.get("market_group") or "DEFAULT").upper(),
                         "thesis": thesis

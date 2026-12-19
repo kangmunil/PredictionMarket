@@ -16,7 +16,7 @@ Key Responsibilities:
 import logging
 from decimal import Decimal
 from typing import Optional, Dict, List
-from datetime import datetime
+from datetime import datetime, timedelta
 import asyncio
 
 from .risk_manager import RiskManager
@@ -31,7 +31,7 @@ class GlobalRiskManager(RiskManager):
 
     def __init__(
         self,
-        total_pnl_limit_pct: float = 0.05,  # 5% Daily Loss Limit
+        total_pnl_limit_pct: float = 0.02,  # 2% Daily Loss Limit
         max_sector_exposure: float = 0.30,  # Max 30% capital in one sector (Crypto, etc.)
         initial_risk_multiplier: float = 0.25
     ):
@@ -47,7 +47,12 @@ class GlobalRiskManager(RiskManager):
         self.circuit_breaker_active = False
         self.last_pnl_check = 0.0
         self.start_of_day_equity = 0.0
-        
+        self.strategy_loss_streak: Dict[str, int] = {}
+        self.strategy_daily_pnl: Dict[str, float] = {}
+        self.strategy_cooldowns: Dict[str, datetime] = {}
+        self.strategy_max_trade_loss_pct = -1.0  # -1%
+        self.strategy_cooldown_hours = 4
+
         # Connections (Injected after init)
         self.pnl_tracker = None
         self.delta_tracker = None
@@ -148,9 +153,56 @@ class GlobalRiskManager(RiskManager):
             if self.signal_bus:
                 await self.signal_bus.update_signal("GLOBAL", "RISK", multiplier=self.risk_multiplier)
 
+    def register_trade_outcome(self, strategy: str, pnl_amount: float, pnl_percent: float):
+        """
+        Track per-strategy outcomes.
+        Cooldown if:
+        - 3 consecutive losses, or
+        - single trade <= -1.0%
+        """
+        if not strategy:
+            return
+
+        now = datetime.now()
+        self._cleanup_strategy_cooldowns(now)
+
+        self.strategy_daily_pnl[strategy] = self.strategy_daily_pnl.get(strategy, 0.0) + float(pnl_amount)
+        if pnl_amount < 0:
+            self.strategy_loss_streak[strategy] = self.strategy_loss_streak.get(strategy, 0) + 1
+        else:
+            self.strategy_loss_streak[strategy] = 0
+
+        if self.strategy_loss_streak.get(strategy, 0) >= 3 or float(pnl_percent) <= self.strategy_max_trade_loss_pct:
+            self.strategy_cooldowns[strategy] = now + timedelta(hours=self.strategy_cooldown_hours)
+            self.strategy_loss_streak[strategy] = 0
+            logger.warning(
+                "🧊 Strategy cooldown activated: %s until %s (pnl=%+.2f, pnl_pct=%+.2f%%)",
+                strategy,
+                self.strategy_cooldowns[strategy].isoformat(),
+                pnl_amount,
+                pnl_percent,
+            )
+
+    def can_trade_strategy(self, strategy: str) -> bool:
+        if self.circuit_breaker_active:
+            return False
+        self._cleanup_strategy_cooldowns(datetime.now())
+        cooldown_until = self.strategy_cooldowns.get(strategy)
+        if cooldown_until and datetime.now() < cooldown_until:
+            return False
+        return True
+
+    def _cleanup_strategy_cooldowns(self, now: datetime):
+        expired = [k for k, ts in self.strategy_cooldowns.items() if ts <= now]
+        for key in expired:
+            self.strategy_cooldowns.pop(key, None)
+
     def get_status(self) -> Dict:
         return {
             "multiplier": self.risk_multiplier,
             "circuit_breaker": self.circuit_breaker_active,
-            "max_loss_pct": self.max_daily_loss_pct
+            "max_loss_pct": self.max_daily_loss_pct,
+            "strategy_cooldowns": {
+                k: v.isoformat() for k, v in self.strategy_cooldowns.items()
+            },
         }

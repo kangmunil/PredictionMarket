@@ -9,6 +9,7 @@ from src.core.gamma_client import GammaClient
 from src.core.signal_bus import SignalBus
 from src.core.budget_manager import BudgetManager
 from src.strategies.crypto_15min_filter import Crypto15MinFilter
+from src.core.config import Config
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -47,8 +48,11 @@ class PureArbitrageV2:
         self.market_map = {}      # yes_id <-> no_id
         self.subscribed_ids = set()
         self.market_cooldowns = {} # market_id -> last_trade_time
+        self.market_cooldown_seconds = 120
+        self.execution_bucket_guard = {}  # market_id:minute_bucket -> ts
         self.is_running = True
         self.notifier = None
+        self.config = Config()
 
     async def run(self):
         logger.info(f">>> Pure Arbitrage V2 (Maker-Taker) Online | Mode: {'DRY' if self.dry_run else 'LIVE'} <<<")
@@ -176,13 +180,21 @@ class PureArbitrageV2:
 
         total_cost = Decimal("0")
         prices = {}
+        depth_impact = Decimal("0")
         
         # 💎 COOLDOWN CHECK: Prevent spamming the same opportunity
         market_id = market_tokens[0] # Use first token as key for the market set
         now = time.time()
+        self.execution_bucket_guard = {
+            k: ts for k, ts in self.execution_bucket_guard.items() if now - ts < 3600
+        }
         if market_id in self.market_cooldowns:
-            if now - self.market_cooldowns[market_id] < 60: # 1-minute logic cooldown
+            if now - self.market_cooldowns[market_id] < self.market_cooldown_seconds:
                 return
+        minute_bucket = int(now // 60)
+        dedupe_key = f"{market_id}:{minute_bucket}"
+        if dedupe_key in self.execution_bucket_guard:
+            return
         
         # Determine target shares for depth check
         # We use base_trade_size (usually $50) to see if it even clears a profit.
@@ -204,24 +216,47 @@ class PureArbitrageV2:
             if avg_p <= 0:
                 # logger.debug(f"ArbV2: Insufficient depth for {test_shares} shares of {tid[:8]}")
                 return # Illiquid leg, abort arb
+            best_ask, _ = book.get_best_ask()
+            if best_ask and best_ask > 0:
+                depth_impact += Decimal(str(max(avg_p - best_ask, 0.0)))
                 
             p_dec = Decimal(str(round(avg_p, 4)))
             prices[tid] = p_dec
             total_cost += p_dec
 
-        # 💎 REALISTIC ARB CONDITION: Sum(AvgFillPrices) < 1.0 - Threshold
-        if total_cost < (Decimal("1.0") - self.min_profit_threshold):
-            profit = Decimal("1.0") - total_cost
-            roi = (profit / total_cost) * 100
+        taker_fee = Decimal(str(self.config.TAKER_FEE))
+        fee_cost = total_cost * taker_fee * Decimal("2")
+        slippage_buffer = Decimal(str(self.config.SLIPPAGE_BUFFER))
+        effective_cost = total_cost + fee_cost + slippage_buffer
+        net_edge = Decimal("1.0") - effective_cost
+
+        # 💎 REALISTIC ARB CONDITION: net_edge must clear threshold
+        if net_edge > self.min_profit_threshold:
+            profit = net_edge
+            roi = (profit / max(effective_cost, Decimal("0.0001"))) * 100
             
-            logger.warning(f"💰 [ArbV2] GLOBAL NEGRISK OPPORTUNITY! (DEPTH ADJUSTED) Cost: ${total_cost:.4f} | ROI: {roi:.2f}% | Basket Size: {len(market_tokens)}")
+            logger.warning(
+                "💰 [ArbV2] GLOBAL NEGRISK OPPORTUNITY! Cost: %.4f | EffCost: %.4f | NetEdge: %.4f | "
+                "ROI: %.2f%% | DepthImpact: %.4f | Basket Size: %s",
+                float(total_cost),
+                float(effective_cost),
+                float(net_edge),
+                float(roi),
+                float(depth_impact),
+                len(market_tokens),
+            )
+
+            if self.risk_manager and hasattr(self.risk_manager, "can_trade_strategy"):
+                if not self.risk_manager.can_trade_strategy("arbhunter"):
+                    logger.warning("🧊 ArbV2 entry blocked by strategy cooldown")
+                    return
             
             # Simple sizing
             size = self.base_trade_size
             
-            await self.execute_trade(market_tokens, prices, size)
+            await self.execute_trade(market_tokens, prices, size, dedupe_key=dedupe_key)
 
-    async def execute_trade(self, tokens: List[str], prices: Dict[str, Decimal], size: float):
+    async def execute_trade(self, tokens: List[str], prices: Dict[str, Decimal], size: float, dedupe_key: Optional[str] = None):
         """
         Executes a NegRisk Arbitrage trade with Dynamic Sizing & Min Notional Guards.
         Ensures 1:1 consistency between Test and Live environments.
@@ -269,6 +304,8 @@ class PureArbitrageV2:
             # Update Cooldown
             market_id = tokens[0]
             self.market_cooldowns[market_id] = time.time()
+            if dedupe_key:
+                self.execution_bucket_guard[dedupe_key] = time.time()
 
             if self.dry_run:
                 # Simulating latency and slippage as in previous version
@@ -277,8 +314,15 @@ class PureArbitrageV2:
                 
                 if self.pnl_tracker:
                     for tid in tokens:
+                        leg_price = float(prices[tid])
+                        leg_notional = shares * leg_price
                         self.pnl_tracker.record_entry(
-                            "arbhunter", tid, "BUY", float(prices[tid]), shares, 
+                            "arbhunter",
+                            tid,
+                            "BUY",
+                            leg_price,
+                            notional_usd=leg_notional,
+                            shares=shares,
                             metadata={
                                 "group": "NEGRISK",
                                 "thesis": {
@@ -318,8 +362,15 @@ class PureArbitrageV2:
                     # Manual Tracking (since direct contract sub might not update balance immediately)
                     if self.pnl_tracker:
                         for tid in tokens:
+                            leg_price = float(prices[tid])
+                            leg_notional = shares * leg_price
                             self.pnl_tracker.record_entry(
-                                "arbhunter", tid, "BUY", float(prices[tid]), shares, 
+                                "arbhunter",
+                                tid,
+                                "BUY",
+                                leg_price,
+                                notional_usd=leg_notional,
+                                shares=shares,
                                 metadata={"group": "NEGRISK", "execution": "ATOMIC"}
                             )
                 else:

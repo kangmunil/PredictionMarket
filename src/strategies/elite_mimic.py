@@ -46,18 +46,23 @@ class EliteMimicAgent:
                 dry_run=True
             )
 
-        # Initialize Watchers
-        self.wallet_watcher = WalletWatcher(client, agent=self, config=self.config)
+        # Initialize WalletWatcher
+        self.wallet_watcher = None
+        self._watcher_enabled = False
+        try:
+            self.wallet_watcher = WalletWatcher(client, agent=self, config=self.config)
+            self._watcher_enabled = True
+        except Exception as exc:
+            logger.warning(f"⚠️ EliteMimic WalletWatcher initialization failed (degraded mode): {exc}")
         self.mimic_logs: List[Dict] = []
 
     async def run(self):
         """Main run loop for EliteMimic agent."""
         logger.info("🌑 EliteMimic Agent Started")
 
-        tasks = [
-            asyncio.create_task(self.wallet_watcher.run(), name="WalletWatcher"),
-            asyncio.create_task(self._status_loop(), name="MimicStatusLoop")
-        ]
+        tasks = [asyncio.create_task(self._status_loop(), name="MimicStatusLoop")]
+        if self.wallet_watcher:
+            tasks.insert(0, asyncio.create_task(self.wallet_watcher.run(), name="WalletWatcher"))
 
         # 0. Low Capital Check
         if self.budget_manager and self.budget_manager.is_low_capital:
@@ -207,7 +212,8 @@ class EliteMimicAgent:
             ai_result=f"Score {signal.sentiment_score}",
             recommendation="COPY" if order_result or dry_run else "FAILED"
         )
-        self.wallet_watcher.trades_executed += 1
+        if self.wallet_watcher:
+            self.wallet_watcher.trades_executed += 1
 
         # Report to Swarm Orchestrator (Trigger Telegram)
         if self.swarm_system:
@@ -220,7 +226,15 @@ class EliteMimicAgent:
         # 🚀 PnL Tracker Logic (Mirror trades as Entries/Exits)
         if self.pnl_tracker:
             if side == "BUY":
-                tid = self.pnl_tracker.record_entry("elitemimic", token_id, "BUY", 0.5, size, metadata={"group": "CRYPTO"}) # Dry price 0.5
+                tid = self.pnl_tracker.record_entry(
+                    "elitemimic",
+                    token_id,
+                    "BUY",
+                    0.5,
+                    notional_usd=size,
+                    shares=(size / 0.5) if 0.5 > 0 else 0.0,
+                    metadata={"group": "CRYPTO"},
+                )  # Dry reference price
                 self.positions[token_id] = {"tid": tid, "size": size}
             elif side == "SELL" and token_id in self.positions:
                 pos = self.positions.pop(token_id)
@@ -249,4 +263,3 @@ class EliteMimicAgent:
             logger.info("✅ EliteMimicAgent resources closed")
         except Exception as e:
             logger.error(f"Error during EliteMimicAgent shutdown: {e}")
-

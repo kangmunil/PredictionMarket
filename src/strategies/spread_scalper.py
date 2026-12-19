@@ -29,7 +29,7 @@ class SpreadScalper:
         # HFT Parameters
         self.min_spread = 0.015 # 1.5% Minimum spread to carry
         self.max_spread = 0.05  # 5.0% Max spread (avoid illiquid traps)
-        self.min_depth = 50.0   # $50 depth required at top level
+        self.min_depth = 100.0  # $100 depth required at top level
         self.size_per_clip = 10.0 # $10 per order
         self.max_inventory = 50.0 # Max $50 exposure per token
         
@@ -38,6 +38,7 @@ class SpreadScalper:
         self.circuit_breaker_until = None
         self.recent_pnl = [] # List of (timestamp, pnl_amount)
         self.max_loss_limit = -10.0 # -$10 in 15 mins triggers breaker
+        self.daily_loss_limit_pct = 0.005  # -0.5% daily loss => disable for day
         
         # State
         self.active_orders = {} # token_id -> [order_ids]
@@ -89,12 +90,26 @@ class SpreadScalper:
         self.recent_pnl = [p for p in self.recent_pnl if p[0] > cutoff]
         
         total_recent_loss = sum(p[1] for p in self.recent_pnl if p[1] < 0)
+        day_loss = sum(p[1] for p in self.recent_pnl if p[0].date() == now.date() and p[1] < 0)
+        capital_base = float(getattr(self.budget_manager, "total_capital", 1000.0) or 1000.0)
+        daily_limit = -capital_base * self.daily_loss_limit_pct
         
         if total_recent_loss <= self.max_loss_limit:
             logger.critical(f"💥 HFT Circuit Breaker TRIPPED! Loss {total_recent_loss:.2f} <= {self.max_loss_limit}")
             self.circuit_breaker_triggered = True
             self.circuit_breaker_until = now + timedelta(hours=1)
             # Cancel all Orders
+            asyncio.create_task(self.client.cancel_all_orders())
+            return True
+        if day_loss <= daily_limit:
+            logger.critical(
+                "💥 HFT Daily loss breaker TRIPPED! Daily loss %.2f <= limit %.2f",
+                day_loss,
+                daily_limit,
+            )
+            self.circuit_breaker_triggered = True
+            tomorrow = datetime(now.year, now.month, now.day) + timedelta(days=1)
+            self.circuit_breaker_until = tomorrow
             asyncio.create_task(self.client.cancel_all_orders())
             return True
             
@@ -133,6 +148,10 @@ class SpreadScalper:
 
     async def _scan_and_quote(self):
         """Find markets with goldilocks spread and place orders"""
+        if hasattr(self, "risk_manager") and self.risk_manager and hasattr(self.risk_manager, "can_trade_strategy"):
+            if not self.risk_manager.can_trade_strategy("spread_scalper"):
+                logger.warning("🧊 SpreadScalper entries blocked by strategy cooldown")
+                return
         if not self.gamma_client: return
 
         # Get high liquidity markets

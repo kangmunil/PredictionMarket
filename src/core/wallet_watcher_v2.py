@@ -57,20 +57,41 @@ class EnhancedWalletWatcher:
             os.getenv("RPC_URL_BACKUP_2", "https://rpc-mainnet.matic.quiknode.pro"),
         ]
         self.current_rpc_index = 0
-        self.w3 = self._connect_rpc()
+        self.w3 = None
+        self.enabled = True
         self.targets = self._load_target_wallets()
+        self.ctf_contract = None
 
         # Intelligence modules
         self.ai_brain = AIModelStrategy(client)
         self.whale_intel = WhaleIntelligence(
             strategy_type="SELECTIVE",  # SELECTIVE, PROPORTIONAL, KELLY, FIXED
-            max_position_size=100.0  # $100 max per position
+            max_position_size=100.0,  # $100 max per position
         )
 
         # Transaction tracking
-        self.last_checked_block = self.w3.eth.block_number
-        self.tx_cache: Dict[str, datetime] = {}  # tx_hash -> detection_time
-        self.whale_tx_timestamps: Dict[str, float] = {}  # tx_hash -> execution_time
+        self.last_checked_block = None
+        self.tx_cache: Dict[str, datetime] = {}
+        self.whale_tx_timestamps: Dict[str, float] = {}
+
+        # Performance tracking
+        self.trades_executed = 0
+        self.trades_skipped = 0
+
+        try:
+            self.w3 = self._connect_rpc()
+        except Exception as exc:  # pragma: no cover - network-dependent
+            self.enabled = False
+            logger.warning(
+                "⚠️ WalletWatcher RPC connection failed during startup; entering degraded mode."
+            )
+            logger.debug(f"WalletWatcher connection failure: {exc}")
+
+            # Still keep profiles initialized for observability, but avoid RPC usage.
+            self._initialize_whale_profiles()
+            return
+
+        self.last_checked_block = self._resolve_last_block()
 
         # Load CTF Exchange Contract for decoding
         try:
@@ -83,12 +104,20 @@ class EnhancedWalletWatcher:
             logger.error(f"❌ Failed to load CTF Exchange ABI: {e}")
             self.ctf_contract = None
 
-        # Performance tracking
-        self.trades_executed = 0
-        self.trades_skipped = 0
-
         # Load historical whale data
         self._initialize_whale_profiles()
+
+    def _resolve_last_block(self) -> Optional[int]:
+        """Resolve current block for watcher startup."""
+        try:
+            return self.w3.eth.block_number
+        except Exception as exc:  # pragma: no cover - network-dependent
+            self.enabled = False
+            logger.warning(
+                "⚠️ WalletWatcher RPC block sync failed; entering degraded mode without active monitoring."
+            )
+            logger.debug(f"WalletWatcher block sync failure: {exc}")
+            return None
 
     def _connect_rpc(self) -> Web3:
         """Connect to RPC with current index."""
@@ -182,6 +211,10 @@ class EnhancedWalletWatcher:
 
     async def run(self):
         """Main monitoring loop"""
+        if not self.enabled:
+            logger.warning("⚠️ WalletWatcher is in degraded mode (RPC unavailable). Skipping watcher loop.")
+            return
+
         logger.info(f"\n{'#'*80}")
         logger.info(f"ELITE MIMIC WALLET WATCHER V2 - ACTIVATED")
         logger.info(f"Monitoring {len(self.targets)} whale wallets")
@@ -298,16 +331,16 @@ class EnhancedWalletWatcher:
                         
                         is_big = False
                         
-                        # Check for USDC-like values (> $5000)
-                        # 5000 USDC = 5,000,000,000 units
-                        threshold = 5_000_000_000 
+                        # Check for USDC-like values (> $1000)
+                        # 1000 USDC = 1,000,000,000 units
+                        threshold = 1_000_000_000 
                         
                         if (t_amt > threshold and t_amt < 1e14) or (m_amt > threshold and m_amt < 1e14):
                              # Likely USDC side (shares are usually 1e18, so >1e14 typically)
                              is_big = True
                              
                         if is_big:
-                            logger.info(f"🐋 DISCOVERED NEW WHALE: {taker_addr} (Trade Val > $5k)")
+                            logger.info(f"🐋 DISCOVERED NEW WHALE: {taker_addr} (Trade Val > $1k)")
                             # Add to tracking temporarily
                             new_whale = {
                                 "address": taker_addr,

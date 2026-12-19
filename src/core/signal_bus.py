@@ -2,11 +2,96 @@ import asyncio
 import logging
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
+from enum import Enum
 
 from src.core.config import Config
 
 logger = logging.getLogger(__name__)
+
+
+class SignalType(str, Enum):
+    NEWS_EVENT = "NEWS_EVENT"
+    WHALE_MOVE = "WHALE_MOVE"
+    GLOBAL_SENTIMENT = "GLOBAL_SENTIMENT"
+    HOT_TOKEN = "HOT_TOKEN"
+    MARKET_OPPORTUNITY = "MARKET_OPPORTUNITY"
+    POSITION_UPDATE = "POSITION_UPDATE"
+    RISK_ALERT = "RISK_ALERT"
+
+
+class SignalPriority(str, Enum):
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+@dataclass
+class Signal:
+    signal_type: SignalType
+    priority: SignalPriority
+    source_bot: str
+    timestamp: datetime
+    ttl: int
+    data: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_expired(self) -> bool:
+        return datetime.now() > (self.timestamp + timedelta(seconds=max(0, self.ttl)))
+
+
+@dataclass
+class GlobalSentiment:
+    overall_score: float = 0.0
+    confidence: float = 0.0
+    dominant_narrative: str = ""
+    top_entities: list[str] = field(default_factory=list)
+    news_count_1h: int = 0
+    updated_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class HotToken:
+    token_id: str
+    condition_id: str = ""
+    market_name: str = ""
+    volume_1h: float = 0.0
+    price_velocity: float = 0.0
+    volatility: float = 0.0
+    reason: str = ""
+    detected_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class WhaleMove:
+    wallet_address: str
+    wallet_name: str = ""
+    market_id: str = ""
+    token_id: str = ""
+    side: str = ""
+    amount_usd: float = 0.0
+    price: float = 0.0
+    entity: str = ""
+    detected_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class NewsEvent:
+    headline: str = ""
+    sentiment_score: float = 0.0
+    entity: str = ""
+    source: str = ""
+    timestamp: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class MarketOpportunity:
+    token_id: str
+    edge_bps: float = 0.0
+    spread_bps: float = 0.0
+    confidence: float = 0.0
+    detected_at: datetime = field(default_factory=datetime.now)
 
 @dataclass
 class MarketSignal:
@@ -66,7 +151,15 @@ class SignalBus:
         }
         self.redis = None
         self._panic_until = None  # datetime when panic mode expires
+        self._subscribers: Dict[SignalType, list[tuple[str, Any]]] = {}
+        self._global_sentiment = GlobalSentiment()
+        self._hot_tokens_cache: Dict[str, HotToken] = {}
+        self._whale_moves: list[WhaleMove] = []
         logger.info("🧠 SignalBus (Hive Mind) Initialized")
+
+    @classmethod
+    async def get_instance(cls):
+        return cls()
 
     def set_redis(self, redis_client):
         """Inject Redis client for persistence"""
@@ -158,6 +251,32 @@ class SignalBus:
             # Persist to Redis
             asyncio.create_task(self._persist_signal(token_id))
 
+    def subscribe(self, signal_type: SignalType, bot_name: str, callback):
+        listeners = self._subscribers.setdefault(signal_type, [])
+        listeners.append((bot_name, callback))
+
+    async def publish(self, signal: Signal):
+        if signal.is_expired:
+            return
+
+        if signal.signal_type == SignalType.GLOBAL_SENTIMENT:
+            self._global_sentiment = GlobalSentiment(**signal.data)
+        elif signal.signal_type == SignalType.HOT_TOKEN:
+            token = HotToken(**signal.data)
+            self._hot_tokens_cache[token.token_id] = token
+        elif signal.signal_type == SignalType.WHALE_MOVE:
+            self._whale_moves.append(WhaleMove(**signal.data))
+
+        listeners = self._subscribers.get(signal.signal_type, [])
+        for _, callback in listeners:
+            try:
+                if asyncio.iscoroutinefunction(callback):
+                    await callback(signal)
+                else:
+                    callback(signal)
+            except Exception as exc:
+                logger.debug(f"Signal callback failed: {exc}")
+
     async def update_market_metrics(
         self,
         token_id: str,
@@ -231,6 +350,34 @@ class SignalBus:
         if token_id not in self._signals:
             return MarketSignal(token_id=token_id) # 빈 신호 반환
         return self._signals[token_id]
+
+    async def get_signal_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """Read-only snapshot for observability and tests."""
+        async with self._lock:
+            return {
+                token_id: {
+                    "token_id": sig.token_id,
+                    "sentiment_score": sig.sentiment_score,
+                    "whale_activity_score": sig.whale_activity_score,
+                    "spread_bps": sig.spread_bps,
+                    "spread_regime": sig.spread_regime,
+                    "last_updated": sig.last_updated.isoformat(),
+                }
+                for token_id, sig in self._signals.items()
+            }
+
+    def get_global_sentiment(self) -> GlobalSentiment:
+        return self._global_sentiment
+
+    def is_token_hot(self, token_id: str) -> bool:
+        return token_id in self._hot_tokens_cache
+
+    def get_token_heat(self, token_id: str) -> Optional[HotToken]:
+        return self._hot_tokens_cache.get(token_id)
+
+    def get_whale_moves(self, minutes: int = 60) -> list[WhaleMove]:
+        cutoff = datetime.now() - timedelta(minutes=max(1, minutes))
+        return [move for move in self._whale_moves if move.detected_at >= cutoff]
 
     async def prune_stale_signals(self, max_age_hours: int = 24, max_signals: int = 3000):
         """
